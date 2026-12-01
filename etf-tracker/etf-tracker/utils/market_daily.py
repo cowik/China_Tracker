@@ -1,32 +1,6 @@
 # -*- coding: utf-8 -*-
 """
 Ежедневный обзор китайского рынка (A-shares) для главной страницы.
-
-Схема работы:
-1. При загрузке главной страницы читается лист `market_daily`. Если на
-   сегодня (по пекинскому времени) уже есть строка — показываем её.
-2. Если строки нет, сегодня рабочий день и по Пекину уже позже
-   GENERATE_AFTER_BJT_HOUR — собирается контекст новостей из RSS-лент
-   китайских финансовых порталов (через сервис RSSHub: ленты агентства
-   CLS и Wallstreetcn). Ленты загружаются по очереди, результаты
-   объединяются и дедуплицируются по ссылке.
-3. Полученный контекст передаётся в Gemini API с жёстким промптом
-   (grounding): модель обязана опираться ТОЛЬКО на предоставленные
-   новости и категорически не должна использовать собственные знания.
-   Задача — пересказ и структурирование фактов, а не генерация.
-4. Встроенный в Gemini инструмент `google_search` (grounding) НЕ
-   используется: на бесплатном тарифе Google он недоступен для
-   моделей 3+ и вызывает HTTP 429. Поиск вынесен наружу.
-5. Неудачная попытка в этой сессии повторно не запускается;
-   вручную можно пересобрать кнопкой «Пересобрать обзор».
-6. Выходные и праздники: показываем последний сохранённый обзор
-   с явной пометкой его даты.
-
-Модели Gemini на бесплатном тарифе (декабрь 2026):
-- gemini-4-hydrogen — самая умная из бесплатных, лимиты ~20 запросов/день;
-- gemini-3.8-flash — стабильная, также бесплатная;
-- gemini-3.5-flash-lite — лёгкая, с более высокими лимитами.
-Hydrogen стоит первой; при 429 автоматически переходим к следующей.
 """
 from __future__ import annotations
 
@@ -50,12 +24,10 @@ READ_TTL = 300
 RU_WEEKDAYS = ["понедельник", "вторник", "среда", "четверг",
                "пятница", "суббота", "воскресенье"]
 
-# Очередь моделей: первая — самая умная из доступных бесплатно.
-# При 429 (превышение лимита) автоматически пробуем следующую.
 GEMINI_MODELS = [
-    "gemini-4-hydrogen",     # самая умная, ~20 запросов/день на free tier
-    "gemini-3.8-flash",      # стабильная, также бесплатная
-    "gemini-3.5-flash-lite", # лёгкая, лимиты выше
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
     "gemini-flash-latest",
 ]
@@ -64,18 +36,23 @@ GEMINI_URL = ("https://generativelanguage.googleapis.com/v1beta/models/"
 GEMINI_TIMEOUT = 120
 MAX_OUTPUT_TOKENS = 16384
 
-# RSS-ленты, которые пробуем по очереди. Все URL — ASCII, без китайских
-# символов. Используется RSSHub как мост к китайским финпорталам.
+# Несколько зеркал RSSHub: публичный rsshub.app часто недоступен из
+# облачных сред (в т.ч. Streamlit Cloud), поэтому пробуем по очереди.
+# Эндпоинты ведут к лентам агентства CLS (телеграф и раздел фондового
+# рынка) и Wallstreetcn.
 RSS_FEEDS = [
-    "https://rsshub.app/cls/telegraph",       # оперативные новости CLS
-    "https://rsshub.app/cls/depth/1003",      # CLS: раздел фондового рынка
-    "https://rsshub.app/cls/depth/1000",      # CLS: важные новости
-    "https://rsshub.app/wallstreetcn/live/global",  # Wallstreetcn: live
+    "https://rsshub.rssforever.com/cls/telegraph",
+    "https://rsshub.feeded.xyz/cls/telegraph",
+    "https://rsshub.pseudoyu.com/cls/telegraph",
+    "https://rss.shab.fun/cls/telegraph",
+    "https://rsshub.app/cls/telegraph",
+    "https://rsshub.rssforever.com/cls/depth/1003",
+    "https://rsshub.feeded.xyz/cls/depth/1003",
+    "https://rsshub.rssforever.com/wallstreetcn/live/global",
 ]
-RSS_TIMEOUT = 20          # сек на загрузку одной ленты
-RSS_MAX_ENTRIES = 10      # сколько последних записей брать из каждой ленты
+RSS_TIMEOUT = 15
+RSS_MAX_ENTRIES = 10
 
-# Жёсткий промпт-grounding: запрещает модели добавлять собственные знания.
 PROMPT_TMPL = (
     "<role>\n"
     "Ты — аналитик, который составляет обзор строго на основе "
@@ -89,8 +66,7 @@ PROMPT_TMPL = (
     "события, которые прямо упомянуты в блоке <context>. Если чего-то "
     "нет в контексте — не упоминай это вообще.\n"
     "2. Никаких домыслов: не интерпретируй события и не делай выводов, "
-    "если они не следуют напрямую из текста новостей. Твоя задача — "
-    "компиляция, а не анализ.\n"
+    "если они не следуют напрямую из текста новостей.\n"
     "3. Работа с датами: если в контексте указано, что сегодня торгов "
     "не было (выходной или праздник), сделай обзор за последний "
     "завершённый торговый день и явно назови его дату, если она есть "
@@ -112,6 +88,7 @@ PROMPT_TMPL = (
 )
 
 _LAST_ERROR: list = [""]
+_LAST_DEBUG: list = [""]     # краткий отчёт: какие ленты ответили, сколько записей
 FAIL_FLAG = "md_fail_date"
 MODEL_FLAG = "md_working_model"
 
@@ -153,7 +130,6 @@ def _fmt_date(date_str: str) -> str:
 
 
 def _strip_html(text: str) -> str:
-    """Убирает HTML-теги из текста новости."""
     if not text:
         return ""
     return re.sub(r"<[^>]+>", "", text).strip()
@@ -162,42 +138,44 @@ def _strip_html(text: str) -> str:
 # ---------------- сбор контекста новостей ---------------------------------
 def _fetch_via_rss() -> tuple[str, list]:
     """
-    Последовательно пробует RSS-ленты из списка RSS_FEEDS.
-    Возвращает объединённый контекст и список источников.
+    Пробует RSS-ленты из RSS_FEEDS. Возвращает (context, sources) и
+    параллельно пишет в _LAST_DEBUG отчёт о том, что ответило.
     """
     all_parts, all_sources = [], []
     seen_links = set()
     headers = {"User-Agent": "Mozilla/5.0 (compatible; ChinaTracker/1.0)"}
+    debug = []
 
     for rss_url in RSS_FEEDS:
         try:
             resp = requests.get(rss_url, timeout=RSS_TIMEOUT, headers=headers)
             if resp.status_code != 200:
-                print(f"RSS {rss_url}: HTTP {resp.status_code}")
+                debug.append(f"{rss_url} -> HTTP {resp.status_code}")
                 continue
             feed = feedparser.parse(resp.content)
-        except Exception as e:
-            print(f"RSS {rss_url} failed: {e}")
-            continue
-
-        entries = feed.entries[:RSS_MAX_ENTRIES]
-        if not entries:
-            continue
-
-        for entry in entries:
-            link = (entry.get("link") or "").strip()
-            if not link or link in seen_links:
+            entries = feed.entries[:RSS_MAX_ENTRIES]
+            debug.append(f"{rss_url} -> {len(entries)} записей")
+            if not entries:
                 continue
-            seen_links.add(link)
 
-            title = (entry.get("title") or "Без заголовка").strip()
-            summary = _strip_html(
-                entry.get("summary") or entry.get("description") or ""
-            )
-            all_sources.append(f"{title}|{link}")
-            all_parts.append(
-                f"- {title}\n  {summary}\n  Источник: {link}"
-            )
+            for entry in entries:
+                link = (entry.get("link") or "").strip()
+                if not link or link in seen_links:
+                    continue
+                seen_links.add(link)
+                title = (entry.get("title") or "Без заголовка").strip()
+                summary = _strip_html(
+                    entry.get("summary") or entry.get("description") or ""
+                )
+                all_sources.append(f"{title}|{link}")
+                all_parts.append(
+                    f"- {title}\n  {summary}\n  Источник: {link}"
+                )
+        except Exception as e:
+            debug.append(f"{rss_url} -> ошибка: {type(e).__name__}: {e}")
+            continue
+
+    _LAST_DEBUG[0] = "; ".join(debug) if debug else "ленты не проверялись"
 
     if not all_parts:
         return "", []
@@ -207,7 +185,6 @@ def _fetch_via_rss() -> tuple[str, list]:
 
 
 def _collect_news() -> tuple[str, list]:
-    """Собирает контекст новостей из RSS-лент."""
     return _fetch_via_rss()
 
 
@@ -232,9 +209,7 @@ def _gemini_request(api_key: str, model: str, news_context: str):
         time=now.strftime("%H:%M"),
     )
     payload = {
-        "contents": [
-            {"role": "user", "parts": [{"text": prompt}]}
-        ],
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": {"maxOutputTokens": MAX_OUTPUT_TOKENS},
     }
     url = GEMINI_URL.format(model=model)
@@ -281,12 +256,12 @@ def _problem_hints() -> str:
 
 
 def _generate():
-    """Сбор контекста -> перебор моделей Gemini -> (текст, источники)."""
     news_context, sources = _collect_news()
 
     if not news_context:
         _LAST_ERROR[0] = ("новости не найдены: ни одна RSS-лента не "
-                          "вернула записей")
+                          "вернула записей. Диагностика: "
+                          f"{_LAST_DEBUG[0][:300]}")
         return None
 
     api_key = _get_api_key()
@@ -414,10 +389,8 @@ def _hint_no_key() -> str:
     return (
         "Обзор не настроен: добавьте `gemini_api_key` в секреты приложения "
         "(Settings → Secrets на Streamlit Cloud) — строкой ВЫШЕ заголовка "
-        "`[gcp_service_account]`; строка, стоящая ПОД заголовком секции, "
-        "относится к секции, и приложение её не увидит. Подходит ключ из "
-        "Google AI Studio любого формата — и старый AIza…, и новый AQ… — "
-        "вставляется как есть. Подробная инструкция — в CHANGES.md."
+        "`[gcp_service_account]`. Подходит ключ из Google AI Studio любого "
+        "формата — и старый AIza…, и новый AQ… — вставляется как есть."
     )
 
 
@@ -432,18 +405,10 @@ def render_market_review() -> None:
 
     with st.container(border=True):
         st.subheader(f"Обзор рынка Китая: {_fmt_date(today_str)}")
-        st.caption(
-            "Короткий обзор A-shares за день: один раз в рабочий день после "
-            "закрытия торгов собирается из новостей китайских финансовых "
-            "порталов (по RSS) через Gemini в режиме строгого следования "
-            "контексту и сохраняется в лист market_daily."
-        )
 
         if (row is None and api_key and not failed_today
                 and _is_workday(now) and now.hour >= GENERATE_AFTER_BJT_HOUR):
-            with st.spinner(
-                    "Собираю сегодняшний обзор рынка "
-                    "(RSS + Gemini, ~10-40 с)…"):
+            with st.spinner("Собираю обзор рынка…"):
                 result = _generate()
             if result is not None:
                 _read_rows.clear()
@@ -467,26 +432,22 @@ def render_market_review() -> None:
             row = _latest_row(rows)
             if row is not None:
                 if generated_failed or failed_today:
-                    reason = ("Сегодняшний обзор собрать не удалось "
-                              f"({_LAST_ERROR[0][:160]})" if generated_failed
-                              else "Сегодняшний обзор собрать не удалось")
+                    reason = ("Сегодняшний обзор собрать не удалось — "
+                              "показан предыдущий")
                 elif _is_workday(now) and now.hour < GENERATE_AFTER_BJT_HOUR:
-                    reason = ("Сегодняшний обзор соберётся после закрытия "
-                              f"рынка (после {GENERATE_AFTER_BJT_HOUR}:00 "
-                              "по Пекину)")
+                    reason = ("Сегодняшний обзор появится после закрытия "
+                              "рынка — показан предыдущий")
                 else:
                     reason = "Обзора за сегодня нет"
-                st.caption(f"{reason} — показан предыдущий "
-                           f"({_fmt_date(row['date'])}).")
+                st.caption(f"{reason} ({_fmt_date(row['date'])}).")
 
         if row is not None and row.get("summary"):
             _render_text(row["summary"])
             _render_sources(row.get("sources", ""))
             st.caption(
-                f"Собрано Gemini {row.get('created_at', '')} (Пекин) на основе "
-                "новостей китайских финансовых порталов. Текст можно "
-                "поправить прямо в листе market_daily — изменения появятся "
-                "здесь в течение нескольких минут."
+                f"Собрано Gemini {row.get('created_at', '')} (Пекин). "
+                "Текст можно поправить прямо в листе market_daily — "
+                "изменения появятся здесь в течение нескольких минут."
             )
         else:
             if not api_key:
@@ -496,22 +457,21 @@ def render_market_review() -> None:
                            "рабочий день.")
             elif now.hour < GENERATE_AFTER_BJT_HOUR:
                 st.caption(
-                    f"Сегодняшний обзор соберётся после закрытия рынка в "
+                    "Сегодняшний обзор появится после закрытия рынка в "
                     f"Китае (после {GENERATE_AFTER_BJT_HOUR}:00 по Пекину)."
                 )
             else:
                 st.info(
-                    "Не удалось собрать обзор прямо сейчас. Причина "
-                    f"последней ошибки: {_LAST_ERROR[0][:200] or 'неизвестна'}."
-                    f"{_problem_hints()} Попробуйте кнопку ниже или "
-                    "зайдите позже."
+                    "Не удалось собрать обзор прямо сейчас. Причина: "
+                    f"{_LAST_ERROR[0][:400] or 'неизвестна'}."
+                    f"{_problem_hints()} Попробуйте кнопку ниже."
                 )
 
         with st.expander("Управление обзором"):
             if api_key:
                 st.caption(
                     "Кнопка удаляет сегодняшнюю строку в market_daily и "
-                    "собирает обзор заново (RSS + один вызов Gemini)."
+                    "собирает обзор заново."
                 )
                 if st.button("Пересобрать обзор за сегодня"):
                     _delete_rows_for(today_str)
@@ -523,7 +483,7 @@ def render_market_review() -> None:
                         st.rerun()
                     else:
                         st.error(f"Не удалось пересобрать обзор: "
-                                 f"{_LAST_ERROR[0][:300]}."
+                                 f"{_LAST_ERROR[0][:400]}."
                                  f"{_problem_hints()}")
             else:
                 st.caption(_hint_no_key())
