@@ -1,24 +1,22 @@
 # -*- coding: utf-8 -*-
 """
-Ежедневный обзор китайского рынка (A-shares) для главной страницы.
+Ежедневный обзор рынка Китая (A-shares).
 
 Архитектура:
-1. Структурированные данные (AKShare) — точные цифры по индексам,
-   объёмам, лимитам. Используются для блоков «Индексы» и «Ключевые
-   события рынка».
-2. Обзоры из RSS (ten2net + Shanghai Securities News) — текстовый
-   контекст для блоков «Фон», «Макроновости», «Корпоративные события».
-3. Gemini синтезирует отчёт, строго разделяя источники данных.
+1. Загружается свежий выпуск «四点半观市» с cnstock.com (Shanghai
+   Securities News) — это готовый профессиональный обзор закрытия:
+   индексы, объёмы, секторы, потоки капитала, мнения аналитиков.
+2. Текст передаётся в Gemini с задачей: перевести на русский,
+   сохранить все факты и цифры, оформить в виде аналитического отчёта.
+3. Китайские иероглифы в ответе запрещены.
 """
 from __future__ import annotations
 
 import datetime as dt
 import re
 
-import akshare as ak
-import feedparser
-import pandas as pd
 import requests
+from bs4 import BeautifulSoup
 import streamlit as st
 
 from utils import sheets_db
@@ -46,81 +44,52 @@ GEMINI_URL = ("https://generativelanguage.googleapis.com/v1beta/models/"
 GEMINI_TIMEOUT = 120
 MAX_OUTPUT_TOKENS = 16384
 
-# RSS-источники обзоров (текстовый контекст)
-RSS_FEEDS = [
-    "https://ten2net.github.io/rss.xml",
-    "https://dedicated.wallstreetcn.com/rss.xml",
-]
-RSS_TIMEOUT = 20
-RSS_MAX_ENTRIES = 8
-
-# Индексы для AKShare: (symbol, отображаемое имя)
-INDEX_SYMBOLS = [
-    ("sh000300", "CSI 300"),
-    ("sh000001", "Shanghai Composite"),
-    ("sz399006", "ChiNext"),
-    ("sh000688", "STAR 50"),
-]
+# Страница тега «四点半观市» на мобильной версии cnstock.com.
+# Там всегда лежат последние выпуски; берём самый свежий.
+CNSTOCK_TAG_URL = "https://m.cnstock.com/tag/79152"
+CNSTOCK_TIMEOUT = 20
+CNSTOCK_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36",
+}
 
 PROMPT_TMPL = (
     "<role>\n"
-    "Ты — аналитик, который составляет обзор строго на основе "
-    "предоставленных данных. Категорически запрещено добавлять любую "
-    "информацию из своих общих знаний, придумывать цифры или делать "
-    "выводы, которых нет в тексте.\n"
+    "Ты — профессиональный финансовый переводчик и аналитик. Твоя "
+    "задача — перевести предоставленный китайский обзор рынка на "
+    "русский язык, сохранив ВСЕ факты, цифры и структуру исходного "
+    "текста. Категорически запрещено добавлять информацию, которой "
+    "нет в исходном тексте, или придумывать цифры.\n"
     "</role>\n\n"
     "<instructions>\n"
-    "1. Строгое следование данным: используй ТОЛЬКО факты, цифры и "
-    "события из блоков <market_data> и <context>. Если чего-то нет — "
-    "не упоминай это вообще.\n"
-    "2. Приоритет источников: блоки «Индексы» и «Ключевые события "
-    "рынка» заполняй ИСКЛЮЧИТЕЛЬНО из <market_data>. Блоки «Фон», "
-    "«Макроновости» и «Корпоративные события» — из <context>. Не "
-    "смешивай источники.\n"
-    "3. Никаких домыслов: не интерпретируй события и не делай выводов, "
-    "если они не следуют напрямую из данных.\n"
-    "4. Работа с датами: если сегодня торгов не было (выходной или "
-    "праздник), сделай обзор за последний завершённый торговый день и "
-    "явно назови его дату, если она есть в данных.\n"
-    "5. Язык и символы: ответ на русском языке. Китайские иероглифы "
+    "1. Переведи текст на русский язык. Китайские иероглифы "
     "ЗАПРЕЩЕНЫ ПОЛНОСТЬЮ. Названия компаний и индексов передавай "
-    "по-русски или латиницей. Если в контексте есть китайское название "
-    "компании, переведи его или передай латиницей.\n"
-    "6. Стиль: плотный, фактический, без вводных фраз и маркетинга.\n"
+    "по-русски или латиницей (например, Shanghai Composite, ChiNext, "
+    "STAR 50, CSI 300).\n"
+    "2. Сохрани все числовые значения, проценты, объёмы торгов, "
+    "названия секторов и конкретных акций.\n"
+    "3. Оформи результат в виде аналитического отчёта со следующей "
+    "структурой (блоки, для которых в исходном тексте нет данных, "
+    "пропусти):\n"
+    "   **Итог дня** — одно-два предложения об общем характере сессии.\n"
+    "   **Индексы** — буллеты с значениями и процентами по каждому "
+    "индексу, который упомянут в исходнике.\n"
+    "   **Фон и настроения** — что определяло настроения инвесторов.\n"
+    "   **Ключевые события рынка** — секторы-лидеры и аутсайдеры, "
+    "объёмы, потоки капитала, отдельные яркие движения акций.\n"
+    "   **Макроновости** — важные макроэкономические события, если "
+    "они есть в исходнике.\n"
+    "   **Корпоративные события** — заметные корпоративные новости, "
+    "если они есть в исходнике.\n"
+    "4. Стиль: плотный, фактический, без вводных фраз и маркетинга. "
+    "Объём — 250-400 слов.\n"
     "</instructions>\n\n"
-    "<output_format>\n"
-    "Ответ — аналитический отчёт за торговый день в формате Markdown. "
-    "Структура строго по блокам ниже. Каждый блок начинается с жирного "
-    "заголовка (**Заголовок**) на отдельной строке, между блоками — "
-    "пустая строка. Если данных для блока нет — блок пропусти целиком.\n\n"
-    "**Итог дня**\n"
-    "Одно-два предложения: как в целом прошла сессия, общий тон рынка.\n\n"
-    "**Индексы**\n"
-    "Буллеты (строка начинается с «- »), по одному на индекс из "
-    "<market_data>: CSI 300, Shanghai Composite, ChiNext, STAR 50. "
-    "Указывай значение и процент изменения.\n\n"
-    "**Фон и настроения**\n"
-    "Два-четыре предложения из <context>: что определяло настроения.\n\n"
-    "**Ключевые события рынка**\n"
-    "Три-пять буллетов из <market_data>: секторы-лидеры и аутсайдеры, "
-    "объёмы, потоки капитала, широта рынка, лимиты.\n\n"
-    "**Макроновости**\n"
-    "Один-три буллета из <context>: важные макроэкономические события.\n\n"
-    "**Корпоративные события**\n"
-    "Один-три буллета из <context>: заметные корпоративные новости.\n\n"
-    "Правила: заголовки — только **...**, буллеты — через «- », объём "
-    "250-400 слов, китайские иероглифы запрещены.\n"
-    "</output_format>\n\n"
-    "<market_data>\n"
-    "{market_data}\n"
-    "</market_data>\n\n"
-    "<context>\n"
-    "{news_context}\n"
-    "</context>\n\n"
+    "<source_text>\n"
+    "{source_text}\n"
+    "</source_text>\n\n"
     "<task>\n"
-    "Сегодня {date_ru} ({weekday_ru}), пекинское время {time}. "
-    "На основе <market_data> и <context> составь аналитический обзор "
-    "китайского фондового рынка (A-shares) за последний торговый день.\n"
+    "Переведи и структурируй предоставленный выше китайский обзор "
+    "рынка A-shares на русский язык согласно instructions.\n"
     "</task>"
 )
 
@@ -166,87 +135,72 @@ def _fmt_date(date_str: str) -> str:
     return f"{RU_WEEKDAYS[d.weekday()]}, {d.day:02d}.{d.month:02d}"
 
 
-def _strip_html(text: str) -> str:
-    if not text:
-        return ""
-    return re.sub(r"<[^>]+>", "", text).strip()
-
-
-# ---------------- структурированные данные (AKShare) ----------------------
-def _fetch_market_data() -> str:
+# ---------------- загрузка обзора с cnstock.com ---------------------------
+def _fetch_cnstock_review() -> tuple[str, str]:
     """
-    Получает точные цифры по индексам через AKShare.
-    Возвращает текстовый блок для промпта или пустую строку.
+    Загружает свежий выпуск «四点半观市» с cnstock.com.
+    Возвращает (текст обзора на китайском, URL статьи) или ("", "").
     """
-    lines = []
+    # Шаг 1: страница тега — там список последних выпусков
     try:
-        for symbol, name in INDEX_SYMBOLS:
-            df = ak.stock_zh_index_daily(symbol=symbol)
-            if df is None or df.empty:
-                continue
-            last = df.iloc[-1]
-            prev = df.iloc[-2] if len(df) > 1 else last
-            close = float(last["close"])
-            prev_close = float(prev["close"])
-            change = close - prev_close
-            pct = (change / prev_close * 100) if prev_close else 0.0
-            lines.append(
-                f"- {name}: {close:.2f} пункта, "
-                f"{'+' if pct >= 0 else ''}{pct:.2f}%"
-            )
+        resp = requests.get(CNSTOCK_TAG_URL, timeout=CNSTOCK_TIMEOUT,
+                            headers=CNSTOCK_HEADERS)
+        resp.raise_for_status()
+        soup = BeautifulSoup(resp.text, "html.parser")
     except Exception as e:
-        print(f"AKShare failed: {e}")
-        return ""
+        _LAST_DEBUG[0] = f"tag page: {type(e).__name__}: {e}"
+        return "", ""
 
-    if not lines:
-        return ""
+    # Ищем первую ссылку на статью внутри тега
+    article_link = None
+    for a in soup.find_all("a", href=True):
+        href = a["href"]
+        if "commonDetail" in href or "/commonDetail/" in href:
+            article_link = href if href.startswith("http") else (
+                "https://m.cnstock.com" + href if href.startswith("/")
+                else "https://m.cnstock.com/" + href
+            )
+            break
 
-    return "Данные по индексам (AKShare):\n" + "\n".join(lines)
+    if not article_link:
+        _LAST_DEBUG[0] = "tag page: ссылка на статью не найдена"
+        return "", ""
 
+    # Шаг 2: сама статья
+    try:
+        art_resp = requests.get(article_link, timeout=CNSTOCK_TIMEOUT,
+                                headers=CNSTOCK_HEADERS)
+        art_resp.raise_for_status()
+        art_soup = BeautifulSoup(art_resp.text, "html.parser")
+    except Exception as e:
+        _LAST_DEBUG[0] = f"article {article_link}: {type(e).__name__}: {e}"
+        return "", article_link
 
-# ---------------- сбор контекста новостей ---------------------------------
-def _fetch_via_rss() -> tuple[str, list]:
-    all_parts, all_sources = [], []
-    seen_links = set()
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; ChinaTracker/1.0)"}
-    debug = []
+    # Извлекаем основной текст: обычно это <div class="content"> или
+    # <article>. Пробуем несколько селекторов.
+    text_container = (
+        art_soup.find("div", class_=re.compile("content|article|main"))
+        or art_soup.find("article")
+        or art_soup
+    )
+    # Убираем скрипты, стили, навигацию
+    for tag in text_container.find_all(["script", "style", "nav", "header",
+                                        "footer", "aside"]):
+        tag.decompose()
+    text = text_container.get_text(separator="\n", strip=True)
 
-    for rss_url in RSS_FEEDS:
-        try:
-            resp = requests.get(rss_url, timeout=RSS_TIMEOUT, headers=headers)
-            if resp.status_code != 200:
-                debug.append(f"{rss_url} -> HTTP {resp.status_code}")
-                continue
-            feed = feedparser.parse(resp.content)
-            entries = feed.entries[:RSS_MAX_ENTRIES]
-            debug.append(f"{rss_url} -> {len(entries)} записей")
-            if not entries:
-                continue
+    # Отрезаем всё, что начинается с копирайта или «返回»
+    for marker in ("凡本报注明", "返回搜狐", "责任编辑", "免责声明"):
+        if marker in text:
+            text = text.split(marker)[0]
 
-            for entry in entries:
-                link = (entry.get("link") or "").strip()
-                if not link or link in seen_links:
-                    continue
-                seen_links.add(link)
-                title = (entry.get("title") or "Без заголовка").strip()
-                summary = _strip_html(
-                    entry.get("summary") or entry.get("description") or ""
-                )
-                all_sources.append(f"{title}|{link}")
-                all_parts.append(
-                    f"- {title}\n  {summary}\n  Источник: {link}"
-                )
-        except Exception as e:
-            debug.append(f"{rss_url} -> ошибка: {type(e).__name__}: {e}")
-            continue
+    text = text.strip()
+    if len(text) < 200:
+        _LAST_DEBUG[0] = f"article {article_link}: текст слишком короткий ({len(text)} симв.)"
+        return "", article_link
 
-    _LAST_DEBUG[0] = "; ".join(debug) if debug else "ленты не проверялись"
-
-    if not all_parts:
-        return "", []
-
-    header = "Обзоры рынка A-shares (RSS):\n"
-    return header + "\n".join(all_parts), all_sources
+    _LAST_DEBUG[0] = f"article {article_link}: извлечено {len(text)} символов"
+    return text, article_link
 
 
 # ---------------- вызов Gemini --------------------------------------------
@@ -261,16 +215,8 @@ def _parse_gemini_response(data: dict):
     return text, []
 
 
-def _gemini_request(api_key: str, model: str, market_data: str,
-                    news_context: str):
-    now = _now_cn()
-    prompt = PROMPT_TMPL.format(
-        market_data=market_data or "Данные по индексам недоступны.",
-        news_context=news_context or "Обзоры недоступны.",
-        date_ru=now.strftime("%d.%m.%Y"),
-        weekday_ru=RU_WEEKDAYS[now.weekday()],
-        time=now.strftime("%H:%M"),
-    )
+def _gemini_request(api_key: str, model: str, source_text: str):
+    prompt = PROMPT_TMPL.format(source_text=source_text)
     payload = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": {"maxOutputTokens": MAX_OUTPUT_TOKENS},
@@ -319,15 +265,11 @@ def _problem_hints() -> str:
 
 
 def _generate():
-    # Слой 1: структурированные данные
-    market_data = _fetch_market_data()
+    source_text, article_url = _fetch_cnstock_review()
 
-    # Слой 2: обзоры из RSS
-    news_context, sources = _fetch_via_rss()
-
-    if not market_data and not news_context:
-        _LAST_ERROR[0] = ("нет данных: ни AKShare, ни RSS не вернули "
-                          f"результатов. Диагностика: {_LAST_DEBUG[0][:300]}")
+    if not source_text:
+        _LAST_ERROR[0] = (f"не удалось загрузить обзор с cnstock.com. "
+                          f"Диагностика: {_LAST_DEBUG[0]}")
         return None
 
     api_key = _get_api_key()
@@ -344,12 +286,12 @@ def _generate():
     errors = []
     for model in models:
         try:
-            text, _ = _gemini_request(api_key, model, market_data,
-                                       news_context)
+            text, _ = _gemini_request(api_key, model, source_text)
         except Exception as e:
             errors.append(f"{model}: {e}")
             continue
         st.session_state[MODEL_FLAG] = model
+        sources = [f"上海证券报 四点半观市|{article_url}"] if article_url else []
         return text, sources
 
     _LAST_ERROR[0] = "; ".join(errors) or "не найдено ни одной модели"
@@ -475,7 +417,7 @@ def render_market_review() -> None:
 
         if (row is None and api_key and not failed_today
                 and _is_workday(now) and now.hour >= GENERATE_AFTER_BJT_HOUR):
-            with st.spinner("Собираю обзор рынка…"):
+            with st.spinner("Загружаю обзор и перевожу…"):
                 result = _generate()
             if result is not None:
                 _read_rows.clear()
