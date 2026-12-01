@@ -5,36 +5,36 @@
 Схема работы:
 1. При загрузке главной страницы читается лист `market_daily` в той же
    Google-таблице. Если на сегодня (по пекинскому времени) уже есть строка —
-   просто показываем её: Gemini вызывается РОВНО ОДИН РАЗ в рабочий день.
+   просто показываем её: генерация идёт РОВНО ОДИН РАЗ в рабочий день.
 2. Если строки нет, сегодня рабочий день и по Пекину уже позже
-   GENERATE_AFTER_BJT_HOUR — делаем ОДИН вызов Gemini API (нативный
-   эндпоинт generativelanguage.googleapis.com, модель семейства 2.x-flash,
-   инструмент google_search — поиск Google для свежих новостей), записываем
-   текст и источники в лист и показываем.
-3. Неудачная попытка в этой сессии повторно не запускается (флаг в
+   GENERATE_AFTER_BJT_HOUR — сначала выполняется поиск свежих новостей
+   через DuckDuckGo (библиотека ddgs, бесплатно, без ключа), затем
+   полученный контекст передаётся в Gemini API (нативный эндпоинт
+   generativelanguage.googleapis.com, модель семейства 3.x-flash) для
+   составления текста обзора. Результат и источники записываются в лист.
+3. Встроенный в Gemini инструмент `google_search` (grounding) НЕ
+   используется: на бесплатном тарифе Google он недоступен для моделей
+   3+ и вызывает HTTP 429. Поэтому поиск вынесен наружу — в DuckDuckGo.
+4. Неудачная попытка в этой сессии повторно не запускается (флаг в
    session_state); вручную можно пересобрать кнопкой «Пересобрать обзор».
-4. Выходные и праздники: показываем последний сохранённый обзор с явной
+5. Выходные и праздники: показываем последний сохранённый обзор с явной
    пометкой его даты.
 
 Ключи нового формата (AQ.*, выдаваемые AI Studio с 2026 г.) работают на
 нативном эндпоинте через заголовок `x-goog-api-key` или параметр `?key=`;
 Bearer для них не используется. При HTTP 401/403 первым делом стоит
-пересоздать ключ в AI Studio (удалив старые) — известная проблема rollout'а.
+пересоздать ключ в AI Studio (удалив старые).
 
 Модели: поколение 2.x выведено из эксплуатации (2.0-flash выключен,
 2.5-flash с 01.12.2026 автонаправляется на 3.5-flash-lite, 2.5-flash-lite
-закрыт для новых пользователей), поэтому очередь моделей — из актуальных:
-gemini-4-hydrogen → gemini-3.5-flash-lite → 3.6/3.8-flash → 3.1-flash-lite
-→ алиас gemini-flash-latest. Каверзный момент: на страницах моделей Google
-указано, что поиск (grounding) может быть недоступен на бесплатном тарифе
-для моделей 3+ (5000 бесплатных поисков в месяц даются при включённом
-биллинге проекта; при 1 обзоре в день — ~22 поиска в месяц — списаний нет).
-Если поиск не работает на бесплатном ключе, это проявится ошибкой —
-модуль покажет точный её текст и подсказку.
+закрыт для новых пользователей), поэтому очередь моделей — из актуальных
+поколений 3.x. Модель `gemini-4-hydrogen` в начале очереди вызывала 429
+(ограниченная квота), поэтому она убрана или перенесена в конец.
 
 Ключ хранится в секретах Streamlit (`gemini_api_key`). Бесплатного тарифа
 хватает с большим запасом: ~1 вызов в рабочий день (~22 в месяц) при
-лимитах free tier в сотни запросов в день.
+лимитах free tier в сотни запросов в день. Поиск в DuckDuckGo — полностью
+бесплатный и без ключа.
 """
 from __future__ import annotations
 
@@ -42,6 +42,7 @@ import datetime as dt
 
 import requests
 import streamlit as st
+from ddgs import DDGS
 
 from utils import sheets_db
 
@@ -62,17 +63,20 @@ RU_WEEKDAYS = ["понедельник", "вторник", "среда", "чет
 # Состав на декабрь 2026 по официальной странице моделей Google:
 # - gemini-2.0-flash выключен (Shut down);
 # - gemini-2.5-flash deprecated: с 01.12.2026 запросы автонаправляются на
-#   gemini-3.5-flash-lite, а сам выбор 2.5 в AI Studio недоступен;
-# - gemini-2.5-flash-lite подаётся, но закрыт для новых пользователей;
-# - для новых проектов Google рекомендует gemini-4-hydrogen или
-#   gemini-3.5-flash-lite — они и идут первыми.
+#   gemini-3.5-flash-lite;
+# - gemini-2.5-flash-lite закрыт для новых пользователей;
+# - gemini-4-hydrogen в нашем случае возвращал 429 (ограниченная квота) —
+#   не ставим его первым, оставляем в конце как резерв.
+# Поскольку google_search больше не используется, ограничение free tier
+# на grounding моделей 3+ нас не касается: любую из этих моделей можно
+# вызывать для генерации текста на бесплатном тарифе.
 GEMINI_MODELS = [
-    "gemini-4-hydrogen",     # текущее поколение, «доступно всем ярусам»
-    "gemini-3.5-flash-lite", # рекомендованная замена 2.5-flash, дешёвая
-    "gemini-3.6-flash",     # стабильные предыдущие поколения flash
+    "gemini-3.5-flash-lite",  # рекомендованная замена 2.5-flash, дешёвая
+    "gemini-3.6-flash",       # стабильные предыдущие поколения flash
     "gemini-3.8-flash",
     "gemini-3.1-flash-lite",
-    "gemini-flash-latest",   # алиас «актуальный flash» — запасной вариант
+    "gemini-flash-latest",    # алиас «актуальный flash» — запасной вариант
+    "gemini-4-hydrogen",      # резерв (может отдавать 429)
 ]
 GEMINI_URL = ("https://generativelanguage.googleapis.com/v1beta/models/"
               "{model}:generateContent")
@@ -81,8 +85,8 @@ MAX_OUTPUT_TOKENS = 16384    # «размышления» модели тоже 
 
 PROMPT_TMPL = (
     "Сегодня {date_ru} ({weekday_ru}), пекинское время {time}. "
-    "С помощью поиска Google собери краткий обзор материкового китайского "
-    "фондового рынка (акции A-shares) за сегодня.\n"
+    "Собери краткий обзор материкового китайского фондового рынка "
+    "(акции A-shares) за сегодня.\n"
     "Если сегодня торгов не было (выходной или праздник в КНР) — коротко "
     "укажи это и сделай обзор последнего завершённого торгового дня, "
     "обязательно назвав его дату.\n"
@@ -91,8 +95,8 @@ PROMPT_TMPL = (
     "2) главные новости и драйверы, повлиявшие на рынок (политика, "
     "регуляторы, макроданные, внешние рынки); 3) заметные секторы дня.\n"
     "Требования: по-русски; 5-7 предложений; плотный фактический текст без "
-    "вводных фраз и маркетинга; только факты, найденные поиском; если "
-    "каких-то данных нет — просто не упоминай их."
+    "вводных фраз и маркетинга; только факты из предоставленных новостей; "
+    "если каких-то данных нет — просто не упоминай их."
 )
 
 # текст последней ошибки генерации (для отладки кнопкой «Пересобрать»)
@@ -148,19 +152,79 @@ def _fmt_date(date_str: str) -> str:
     return f"{RU_WEEKDAYS[d.weekday()]}, {d.day:02d}.{d.month:02d}"
 
 
-def _build_prompt() -> str:
+def _build_prompt(news_context: str = "") -> str:
+    """Формирует итоговый промпт. Если есть контекст новостей из
+    DuckDuckGo — просит модель опираться ТОЛЬКО на него."""
     now = _now_cn()
-    return PROMPT_TMPL.format(
+    base = PROMPT_TMPL.format(
         date_ru=now.strftime("%d.%m.%Y"),
         weekday_ru=RU_WEEKDAYS[now.weekday()],
         time=now.strftime("%H:%M"),
     )
+    if news_context:
+        return (
+            f"{base}\n\n"
+            "Ниже приведены свежие новости, найденные в интернете. "
+            "Используй ТОЛЬКО эту информацию для составления обзора. "
+            "Если в новостях нет каких-то данных (например, процентов по "
+            "индексам), не упоминай их.\n\n"
+            f"{news_context}"
+        )
+    return (
+        f"{base}\n\n"
+        "Не удалось получить свежие новости из поиска. Постарайся дать "
+        "обзор на основе своих общих знаний, но укажи, что данные могут "
+        "быть неактуальны."
+    )
+
+
+# ---------------- поиск в DuckDuckGo --------------------------------------
+def _search_duckduckgo(
+        query: str = "A-shares China stock market news",
+        max_results: int = 5) -> tuple[str, list]:
+    """
+    Ищет новости в DuckDuckGo и возвращает:
+    - news_context: форматированный текст для промпта (заголовки + описания).
+    - sources: список строк "title|uri" для сохранения в лист market_daily.
+    При ошибке поиска возвращает ("", []) — генерация продолжится без
+    свежих новостей, но пользователь увидит пометку в тексте обзора.
+    """
+    try:
+        with DDGS() as ddgs:
+            results = list(ddgs.news(
+                query,
+                region="cn-zh",   # регион Китай
+                timelimit="d",    # только за последний день
+                max_results=max_results,
+            ))
+    except Exception as e:
+        print(f"DuckDuckGo search failed: {e}")
+        return "", []
+
+    if not results:
+        return "", []
+
+    context_parts = [
+        "Свежие новости из поиска DuckDuckGo (за последний день):"
+    ]
+    sources = []
+    for item in results:
+        title = (item.get("title") or "Без заголовка").strip()
+        body = (item.get("body") or "").strip()
+        url = (item.get("url") or "").strip()
+        if url:
+            sources.append(f"{title}|{url}")
+        if title or body:
+            context_parts.append(f"- {title}\n  {body}\n  Источник: {url}")
+
+    return "\n".join(context_parts), sources
 
 
 # ---------------- вызов Gemini (нативный эндпоинт) ------------------------
 def _parse_gemini_response(data: dict):
-    """Текст + источники из ответа generateContent с google_search.
-    Части с пометкой thought (размышления) в текст не попадают."""
+    """Текст из ответа generateContent. Части с пометкой thought
+    (размышления) в текст не попадают. Источники больше не парсятся
+    отсюда — они приходят из DuckDuckGo на уровне _generate()."""
     cand = (data.get("candidates") or [{}])[0]
     parts = ((cand.get("content") or {}).get("parts")) or []
     text = "\n".join(p.get("text", "") for p in parts
@@ -168,14 +232,7 @@ def _parse_gemini_response(data: dict):
     if not text:
         raise ValueError("пустой ответ модели "
                           f"(finishReason={cand.get('finishReason', '—')})")
-    sources = []
-    for chunk in (cand.get("groundingMetadata") or {}).get("groundingChunks") or []:
-        web = chunk.get("web") or {}
-        uri = (web.get("uri") or "").strip()
-        if uri:
-            title = (web.get("title") or web.get("domain") or uri).strip()
-            sources.append(f"{title}|{uri}")
-    return text, _dedupe(sources)
+    return text, []  # sources всегда пуст; они берутся из DuckDuckGo
 
 
 def _dedupe(items: list, cap: int = 8) -> list:
@@ -187,15 +244,17 @@ def _dedupe(items: list, cap: int = 8) -> list:
     return out[:cap]
 
 
-def _gemini_request(api_key: str, model: str):
-    """Один вызов generateContent с google_search. Ключ передаётся
-    заголовком x-goog-api-key; при ошибках авторизации (в т.ч. 400
-    «API key not valid», наблюдаемом для невалидных ключей) пробуем ещё
-    вариант ?key= — оба способа документированы и работают с ключами
-    нового формата AQ.*."""
+def _gemini_request(api_key: str, model: str, news_context: str = ""):
+    """Один вызов generateContent БЕЗ встроенного google_search.
+    Контекст новостей передаётся в промпте. Ключ передаётся заголовком
+    x-goog-api-key; при ошибках авторизации (в т.ч. 400 «API key not
+    valid») пробуем ещё вариант ?key= — оба способа документированы и
+    работают с ключами нового формата AQ.*."""
     payload = {
-        "contents": [{"role": "user", "parts": [{"text": _build_prompt()}]}],
-        "tools": [{"google_search": {}}],
+        "contents": [
+            {"role": "user", "parts": [{"text": _build_prompt(news_context)}]}
+        ],
+        # "tools": [{"google_search": {}}],  # УДАЛЕНО: grounding недоступен
         "generationConfig": {"maxOutputTokens": MAX_OUTPUT_TOKENS},
     }
     url = GEMINI_URL.format(model=model)
@@ -228,51 +287,44 @@ def _auth_problem_hint() -> str:
     return ""
 
 
-def _grounding_problem_hint() -> str:
-    """Подсказка, если последняя ошибка похожа на недоступность
-    веб-поиска (google_search) — по страницам моделей Google поиск может
-    быть недоступен на бесплатном тарифе для моделей 3+ (в бесплатных
-    5 000 поисков/мес идёт с включённым биллингом проекта)."""
-    err = _LAST_ERROR[0].lower()
-    tool_markers = ("google_search", "grounding", "tool")
-    avail_markers = ("not available", "not supported", "unavailable",
-                     "unabled", "permission", "billing")
-    if any(t in err for t in tool_markers) and any(a in err for a in avail_markers):
-        return (" Похоже, поиск (google_search) недоступен для вашего "
-                "тарифа: на бесплатном плане Google ограничивает grounding "
-                "у моделей 3+ (5 000 бесплатных поисков в месяц даются при "
-                "включённом биллинге проекта). Вариант: включить биллинг в "
-                "Google Cloud — при одном обзоре в день (~22 поиска в месяц) "
-                "фактических списаний не будет.")
-    return ""
-
-
 def _problem_hints() -> str:
-    return _auth_problem_hint() + _grounding_problem_hint()
+    return _auth_problem_hint()
 
 
 def _generate():
-    """Одна попытка собрать обзор: модели из GEMINI_MODELS по очереди
-    (первая успешная запоминается на сессию). Возвращает (текст, источники)
-    или None; причина — в _LAST_ERROR."""
+    """Одна попытка собрать обзор:
+    1. Поиск свежих новостей в DuckDuckGo.
+    2. Перебор моделей Gemini с передачей им контекста новостей
+       (первая успешная запоминается на сессию).
+    Возвращает (текст, источники) или None; причина — в _LAST_ERROR.
+    """
+    # Шаг 1: поиск
+    news_context, sources = _search_duckduckgo()
+    if not news_context:
+        print("DuckDuckGo не дал результатов, генерируем без свежих новостей")
+
+    # Шаг 2: Gemini
     api_key = _get_api_key()
     if not api_key:
         _LAST_ERROR[0] = "в секретах приложения не задан gemini_api_key"
         return None
+
     remembered = st.session_state.get(MODEL_FLAG)
     models = []
     for m in [remembered] + GEMINI_MODELS:
         if m and m not in models:
             models.append(m)
+
     errors = []
     for model in models:
         try:
-            result = _gemini_request(api_key, model)
+            text, _ = _gemini_request(api_key, model, news_context)
         except Exception as e:
             errors.append(f"{model}: {e}")
             continue
         st.session_state[MODEL_FLAG] = model
-        return result
+        return text, sources
+
     _LAST_ERROR[0] = "; ".join(errors) or "не найдено ни одной модели"
     return None
 
@@ -404,15 +456,16 @@ def render_market_review() -> None:
         st.subheader(f"Обзор рынка Китая: {_fmt_date(today_str)}")
         st.caption(
             "Короткий обзор A-shares за день: один раз в рабочий день после "
-            "закрытия торгов собирается Gemini с поиском Google и "
-            "сохраняется в лист market_daily."
+            "закрытия торгов собирается из новостей DuckDuckGo через Gemini "
+            "и сохраняется в лист market_daily."
         )
 
         # --- генерация: ровно один вызов в рабочий день ---
         if (row is None and api_key and not failed_today
                 and _is_workday(now) and now.hour >= GENERATE_AFTER_BJT_HOUR):
             with st.spinner(
-                    "Собираю сегодняшний обзор рынка (Gemini + поиск, ~10-40 с)…"):
+                    "Собираю сегодняшний обзор рынка "
+                    "(DuckDuckGo + Gemini, ~10-40 с)…"):
                 result = _generate()
             if result is not None:
                 _read_rows.clear()
@@ -441,8 +494,9 @@ def render_market_review() -> None:
                               f"({_LAST_ERROR[0][:160]})" if generated_failed
                               else "Сегодняшний обзор собрать не удалось")
                 elif _is_workday(now) and now.hour < GENERATE_AFTER_BJT_HOUR:
-                    reason = (f"Сегодняшний обзор соберётся после закрытия рынка "
-                              f"(после {GENERATE_AFTER_BJT_HOUR}:00 по Пекину)")
+                    reason = ("Сегодняшний обзор соберётся после закрытия "
+                              f"рынка (после {GENERATE_AFTER_BJT_HOUR}:00 "
+                              "по Пекину)")
                 else:
                     reason = "Обзора за сегодня нет"
                 st.caption(f"{reason} — показан предыдущий "
@@ -452,9 +506,10 @@ def render_market_review() -> None:
             _render_text(row["summary"])
             _render_sources(row.get("sources", ""))
             st.caption(
-                f"Собрано Gemini {row.get('created_at', '')} (Пекин). Текст "
-                "можно поправить прямо в листе market_daily — изменения "
-                "появятся здесь в течение нескольких минут."
+                f"Собрано Gemini {row.get('created_at', '')} (Пекин) на основе "
+                "новостей DuckDuckGo. Текст можно поправить прямо в листе "
+                "market_daily — изменения появятся здесь в течение "
+                "нескольких минут."
             )
         else:
             if not api_key:
@@ -480,7 +535,7 @@ def render_market_review() -> None:
             if api_key:
                 st.caption(
                     "Кнопка удаляет сегодняшнюю строку в market_daily и "
-                    "собирает обзор заново (один вызов Gemini)."
+                    "собирает обзор заново (DuckDuckGo + один вызов Gemini)."
                 )
                 if st.button("Пересобрать обзор за сегодня"):
                     _delete_rows_for(today_str)
