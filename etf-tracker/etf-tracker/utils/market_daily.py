@@ -382,9 +382,11 @@ def _render_sources(sources_cell: str) -> None:
 def _hint_no_key() -> str:
     return (
         "Обзор не настроен: добавьте `gemini_api_key` в секреты приложения "
-        "(Settings → Secrets на Streamlit Cloud). Подходит ключ из Google AI "
-        "Studio любого формата — и старый AIza…, и новый AQ… — вставляется "
-        "как есть. Подробная инструкция — в CHANGES.md."
+        "(Settings → Secrets на Streamlit Cloud) — строкой ВЫШЕ заголовка "
+        "`[gcp_service_account]`; строка, стоящая ПОД заголовком секции, "
+        "относится к секции, и приложение её не увидит. Подходит ключ из "
+        "Google AI Studio любого формата — и старый AIza…, и новый AQ… — "
+        "вставляется как есть. Подробная инструкция — в CHANGES.md."
     )
 
 
