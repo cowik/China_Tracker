@@ -31,6 +31,13 @@ SHEET_SCHEMAS = {
     "pe_cache": ["date", "index_key", "pe"],
     # --- tab for the top-10 constituents feature (monthly snapshots) ---
     "holdings_cache": ["index_key", "date", "code", "en_name", "weight"],
+    # --- LLM-generated one-line descriptions for new top-10 companies
+    # (Gemini); written once per new company, editable by hand. Read by
+    # index_holdings as a fallback when DESCRIPTIONS_RU has no code. ---
+    "holdings_descriptions": ["code", "description"],
+    # --- daily LLM market review (one row per working day; created
+    # automatically on first use; text can be edited by hand) ---
+    "market_daily": ["date", "created_at", "summary", "sources"],
     # --- 5-year median P/E values pasted BY HAND from the Wind terminal ---
     # Read by index_valuation (overrides the computed medians); the app never
     # writes rows into this tab.
