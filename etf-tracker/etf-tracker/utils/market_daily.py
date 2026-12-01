@@ -7,39 +7,33 @@
    Google-таблице. Если на сегодня (по пекинскому времени) уже есть строка —
    просто показываем её: генерация идёт РОВНО ОДИН РАЗ в рабочий день.
 2. Если строки нет, сегодня рабочий день и по Пекину уже позже
-   GENERATE_AFTER_BJT_HOUR — сначала выполняется поиск свежих новостей
-   через DuckDuckGo (библиотека ddgs, бесплатно, без ключа), затем
-   полученный контекст передаётся в Gemini API (нативный эндпоинт
-   generativelanguage.googleapis.com, модель семейства 3.x-flash) для
-   составления текста обзора. Результат и источники записываются в лист.
+   GENERATE_AFTER_BJT_HOUR — сначала собираются новости из двух источников:
+   a) поиск в DuckDuckGo с фильтром `site:aastocks.com` (только этот домен);
+   b) попытка прочитать RSS-ленту aastocks.com (если она доступна).
+   Полученный контекст передаётся в Gemini API (нативный эндпоинт
+   generativelanguage.googleapis.com, модель поколения 3.x/4.x flash).
 3. Встроенный в Gemini инструмент `google_search` (grounding) НЕ
    используется: на бесплатном тарифе Google он недоступен для моделей
-   3+ и вызывает HTTP 429. Поэтому поиск вынесен наружу — в DuckDuckGo.
+   3+ и вызывает HTTP 429. Поиск вынесен наружу — в DuckDuckGo.
 4. Неудачная попытка в этой сессии повторно не запускается (флаг в
    session_state); вручную можно пересобрать кнопкой «Пересобрать обзор».
 5. Выходные и праздники: показываем последний сохранённый обзор с явной
    пометкой его даты.
 
-Ключи нового формата (AQ.*, выдаваемые AI Studio с 2026 г.) работают на
-нативном эндпоинте через заголовок `x-goog-api-key` или параметр `?key=`;
-Bearer для них не используется. При HTTP 401/403 первым делом стоит
-пересоздать ключ в AI Studio (удалив старые).
-
-Модели: поколение 2.x выведено из эксплуатации (2.0-flash выключен,
-2.5-flash с 01.12.2026 автонаправляется на 3.5-flash-lite, 2.5-flash-lite
-закрыт для новых пользователей), поэтому очередь моделей — из актуальных
-поколений 3.x. Модель `gemini-4-hydrogen` в начале очереди вызывала 429
-(ограниченная квота), поэтому она убрана или перенесена в конец.
-
-Ключ хранится в секретах Streamlit (`gemini_api_key`). Бесплатного тарифа
-хватает с большим запасом: ~1 вызов в рабочий день (~22 в месяц) при
-лимитах free tier в сотни запросов в день. Поиск в DuckDuckGo — полностью
-бесплатный и без ключа.
+Модели Gemini на бесплатном тарифе (декабрь 2026):
+- gemini-4-hydrogen — самая умная из бесплатных, но лимит ~20 запросов/день;
+- gemini-3.8-flash — также бесплатна, стабильная замена;
+- gemini-3.5-flash-lite — лёгкая, с более высокими лимитами.
+Модель gemini-4-hydrogen ставим первой, так как задача — один запрос в день,
+и её лимитов с запасом хватает. При 429 автоматически переходим к
+следующей модели из списка.
 """
 from __future__ import annotations
 
 import datetime as dt
+from xml.etree import ElementTree
 
+import feedparser
 import requests
 import streamlit as st
 from ddgs import DDGS
@@ -47,41 +41,39 @@ from ddgs import DDGS
 from utils import sheets_db
 
 # ---------------- настройки блока -----------------------------------------
-SHEET_TAB = "market_daily"     # лист в общей Google-таблице
+SHEET_TAB = "market_daily"
 SHEET_HEADERS = ["date", "created_at", "summary", "sources"]
 
-TZ_CN = dt.timezone(dt.timedelta(hours=8))  # Пекин: определяет «сегодня»
-GENERATE_AFTER_BJT_HOUR = 16  # собирать обзор только после этого часа по
-                              # Пекину (рынок закрывается в 15:00); до этого
-                              # показывается предыдущий торговый день
-READ_TTL = 300                # сек: как часто перечитывать лист
+TZ_CN = dt.timezone(dt.timedelta(hours=8))
+GENERATE_AFTER_BJT_HOUR = 16
+READ_TTL = 300
 
 RU_WEEKDAYS = ["понедельник", "вторник", "среда", "четверг",
                "пятница", "суббота", "воскресенье"]
 
-# Модели пробуются по очереди (первая успешная запоминается на сессию).
-# Состав на декабрь 2026 по официальной странице моделей Google:
-# - gemini-2.0-flash выключен (Shut down);
-# - gemini-2.5-flash deprecated: с 01.12.2026 запросы автонаправляются на
-#   gemini-3.5-flash-lite;
-# - gemini-2.5-flash-lite закрыт для новых пользователей;
-# - gemini-4-hydrogen в нашем случае возвращал 429 (ограниченная квота) —
-#   не ставим его первым, оставляем в конце как резерв.
-# Поскольку google_search больше не используется, ограничение free tier
-# на grounding моделей 3+ нас не касается: любую из этих моделей можно
-# вызывать для генерации текста на бесплатном тарифе.
+# Очередь моделей: первая — самая умная из доступных бесплатно.
+# При 429 (превышение лимита) автоматически пробуем следующую.
 GEMINI_MODELS = [
-    "gemini-3.5-flash-lite",  # рекомендованная замена 2.5-flash, дешёвая
-    "gemini-3.6-flash",       # стабильные предыдущие поколения flash
-    "gemini-3.8-flash",
+    "gemini-4-hydrogen",     # самая умная, ~20 запросов/день на free tier
+    "gemini-3.8-flash",      # стабильная, также бесплатная
+    "gemini-3.5-flash-lite", # лёгкая, лимиты выше
     "gemini-3.1-flash-lite",
-    "gemini-flash-latest",    # алиас «актуальный flash» — запасной вариант
-    "gemini-4-hydrogen",      # резерв (может отдавать 429)
+    "gemini-flash-latest",
 ]
 GEMINI_URL = ("https://generativelanguage.googleapis.com/v1beta/models/"
               "{model}:generateContent")
-GEMINI_TIMEOUT = 120          # сек: поиск + размышления могут идти долго
-MAX_OUTPUT_TOKENS = 16384    # «размышления» модели тоже занимают лимит
+GEMINI_TIMEOUT = 120
+MAX_OUTPUT_TOKENS = 16384
+
+# Возможный RSS-лента aastocks.com. Публичной документации на неё нет,
+# поэтому пробуем несколько вероятных URL; если ни один не ответит —
+# просто пропускаем этот источник.
+AASTOCKS_RSS_URLS = [
+    "https://www.aastocks.com/en/rss/news.xml",
+    "https://www.aastocks.com/tc/rss/news.xml",
+    "https://www.aastocks.com/rss/news.xml",
+    "http://www.aastocks.com/tc/stocks/news/rss.xml",
+]
 
 PROMPT_TMPL = (
     "Сегодня {date_ru} ({weekday_ru}), пекинское время {time}. "
@@ -99,20 +91,13 @@ PROMPT_TMPL = (
     "если каких-то данных нет — просто не упоминай их."
 )
 
-# текст последней ошибки генерации (для отладки кнопкой «Пересобрать»)
 _LAST_ERROR: list = [""]
-
-# флаг в session_state: неудачная попытка за сегодня (ключ = дата)
 FAIL_FLAG = "md_fail_date"
-# запомненная рабочая модель сессии
 MODEL_FLAG = "md_working_model"
 
 
 # ---------------- секреты и время -----------------------------------------
 def _get_api_key() -> str:
-    """Ключ Gemini из секретов Streamlit (пустая строка, если не задан).
-    Подходит любой формат: старый AIza… и новый AQ.… — код не проверяет
-    префикс."""
     try:
         val = st.secrets["gemini_api_key"]
         return str(val).strip() if val is not None else ""
@@ -125,14 +110,10 @@ def _now_cn() -> dt.datetime:
 
 
 def _is_workday(d) -> bool:
-    """Пн-Пт по пекинскому календарю. Праздники КНР не отслеживаются:
-    в праздничный день модель честно напишет, что торгов не было."""
     return d.weekday() < 5
 
 
 def _norm_date(value: str) -> str:
-    """Приводит значение ячейки с датой к 'YYYY-MM-DD' — страховка от
-    того, что Sheets мог распарсить дату в другом формате."""
     s = (value or "").strip()
     for fmt in ("%Y-%m-%d", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M",
                 "%d.%m.%Y", "%d.%m.%y"):
@@ -144,7 +125,6 @@ def _norm_date(value: str) -> str:
 
 
 def _fmt_date(date_str: str) -> str:
-    """'2025-11-28' -> 'пятница, 28.11'."""
     try:
         d = dt.datetime.strptime(date_str, "%Y-%m-%d").date()
     except ValueError:
@@ -153,8 +133,6 @@ def _fmt_date(date_str: str) -> str:
 
 
 def _build_prompt(news_context: str = "") -> str:
-    """Формирует итоговый промпт. Если есть контекст новостей из
-    DuckDuckGo — просит модель опираться ТОЛЬКО на него."""
     now = _now_cn()
     base = PROMPT_TMPL.format(
         date_ru=now.strftime("%d.%m.%Y"),
@@ -164,49 +142,42 @@ def _build_prompt(news_context: str = "") -> str:
     if news_context:
         return (
             f"{base}\n\n"
-            "Ниже приведены свежие новости, найденные в интернете. "
-            "Используй ТОЛЬКО эту информацию для составления обзора. "
-            "Если в новостях нет каких-то данных (например, процентов по "
-            "индексам), не упоминай их.\n\n"
+            "Ниже приведены свежие новости с aastocks.com (через поиск "
+            "DuckDuckGo и RSS, если доступен). Используй ТОЛЬКО эту "
+            "информацию для составления обзора. Если в новостях нет "
+            "каких-то данных (например, процентов по индексам), не "
+            "упоминай их.\n\n"
             f"{news_context}"
         )
     return (
         f"{base}\n\n"
-        "Не удалось получить свежие новости из поиска. Постарайся дать "
-        "обзор на основе своих общих знаний, но укажи, что данные могут "
-        "быть неактуальны."
+        "Не удалось получить свежие новости с aastocks.com. Постарайся "
+        "дать обзор на основе своих общих знаний, но укажи, что данные "
+        "могут быть неактуальны."
     )
 
 
-# ---------------- поиск в DuckDuckGo --------------------------------------
-def _search_duckduckgo(
-        query: str = "A-shares China stock market news",
-        max_results: int = 5) -> tuple[str, list]:
-    """
-    Ищет новости в DuckDuckGo и возвращает:
-    - news_context: форматированный текст для промпта (заголовки + описания).
-    - sources: список строк "title|uri" для сохранения в лист market_daily.
-    При ошибке поиска возвращает ("", []) — генерация продолжится без
-    свежих новостей, но пользователь увидит пометку в тексте обзора.
-    """
+# ---------------- источники новостей --------------------------------------
+def _search_aastocks_via_ddg(max_results: int = 5) -> tuple[str, list]:
+    """Поиск новостей только по домену aastocks.com через DuckDuckGo."""
+    query = ("A-shares China stock market news "
+             "site:aastocks.com")
     try:
         with DDGS() as ddgs:
             results = list(ddgs.news(
                 query,
-                region="cn-zh",   # регион Китай
-                timelimit="d",    # только за последний день
+                region="cn-zh",
+                timelimit="d",
                 max_results=max_results,
             ))
     except Exception as e:
-        print(f"DuckDuckGo search failed: {e}")
+        print(f"DuckDuckGo (aastocks) failed: {e}")
         return "", []
 
     if not results:
         return "", []
 
-    context_parts = [
-        "Свежие новости из поиска DuckDuckGo (за последний день):"
-    ]
+    parts = ["Новости с aastocks.com (DuckDuckGo, за последний день):"]
     sources = []
     for item in results:
         title = (item.get("title") or "Без заголовка").strip()
@@ -215,16 +186,66 @@ def _search_duckduckgo(
         if url:
             sources.append(f"{title}|{url}")
         if title or body:
-            context_parts.append(f"- {title}\n  {body}\n  Источник: {url}")
+            parts.append(f"- {title}\n  {body}\n  Источник: {url}")
+    return "\n".join(parts), sources
 
-    return "\n".join(context_parts), sources
+
+def _fetch_aastocks_rss() -> tuple[str, list]:
+    """Пытается прочитать RSS-ленту aastocks.com.
+    Публичной документации на RSS нет, поэтому перебираем несколько
+    вероятных URL. Если ни один не работает — возвращаем ("", [])."""
+    for rss_url in AASTOCKS_RSS_URLS:
+        try:
+            feed = feedparser.parse(rss_url)
+            if feed.bozo and not feed.entries:
+                continue
+            entries = feed.entries[:5]
+            if not entries:
+                continue
+            parts = [f"Новости из RSS aastocks.com ({rss_url}):"]
+            sources = []
+            for entry in entries:
+                title = (entry.get("title") or "Без заголовка").strip()
+                summary = (entry.get("summary") or "").strip()
+                link = (entry.get("link") or "").strip()
+                if link:
+                    sources.append(f"{title}|{link}")
+                if title or summary:
+                    parts.append(f"- {title}\n  {summary}\n  Источник: {link}")
+            return "\n".join(parts), sources
+        except Exception as e:
+            print(f"RSS {rss_url} failed: {e}")
+            continue
+    return "", []
 
 
-# ---------------- вызов Gemini (нативный эндпоинт) ------------------------
+def _collect_news() -> tuple[str, list]:
+    """Собирает контекст новостей из всех источников и объединяет его."""
+    contexts = []
+    all_sources = []
+
+    ddg_context, ddg_sources = _search_aastocks_via_ddg()
+    if ddg_context:
+        contexts.append(ddg_context)
+        all_sources.extend(ddg_sources)
+
+    rss_context, rss_sources = _fetch_aastocks_rss()
+    if rss_context:
+        contexts.append(rss_context)
+        all_sources.extend(rss_sources)
+
+    # Убираем дубликаты источников
+    seen, unique_sources = set(), []
+    for s in all_sources:
+        if s not in seen:
+            seen.add(s)
+            unique_sources.append(s)
+
+    return "\n\n".join(contexts), unique_sources
+
+
+# ---------------- вызов Gemini --------------------------------------------
 def _parse_gemini_response(data: dict):
-    """Текст из ответа generateContent. Части с пометкой thought
-    (размышления) в текст не попадают. Источники больше не парсятся
-    отсюда — они приходят из DuckDuckGo на уровне _generate()."""
     cand = (data.get("candidates") or [{}])[0]
     parts = ((cand.get("content") or {}).get("parts")) or []
     text = "\n".join(p.get("text", "") for p in parts
@@ -232,29 +253,14 @@ def _parse_gemini_response(data: dict):
     if not text:
         raise ValueError("пустой ответ модели "
                           f"(finishReason={cand.get('finishReason', '—')})")
-    return text, []  # sources всегда пуст; они берутся из DuckDuckGo
-
-
-def _dedupe(items: list, cap: int = 8) -> list:
-    seen, out = set(), []
-    for it in items:
-        if it not in seen:
-            seen.add(it)
-            out.append(it)
-    return out[:cap]
+    return text, []
 
 
 def _gemini_request(api_key: str, model: str, news_context: str = ""):
-    """Один вызов generateContent БЕЗ встроенного google_search.
-    Контекст новостей передаётся в промпте. Ключ передаётся заголовком
-    x-goog-api-key; при ошибках авторизации (в т.ч. 400 «API key not
-    valid») пробуем ещё вариант ?key= — оба способа документированы и
-    работают с ключами нового формата AQ.*."""
     payload = {
         "contents": [
             {"role": "user", "parts": [{"text": _build_prompt(news_context)}]}
         ],
-        # "tools": [{"google_search": {}}],  # УДАЛЕНО: grounding недоступен
         "generationConfig": {"maxOutputTokens": MAX_OUTPUT_TOKENS},
     }
     url = GEMINI_URL.format(model=model)
@@ -270,13 +276,12 @@ def _gemini_request(api_key: str, model: str, news_context: str = ""):
             return _parse_gemini_response(resp.json())
         last_err = f"HTTP {resp.status_code}: {resp.text[:180]}"
         if resp.status_code in (400, 401, 403):
-            continue  # возможно, ключ ждёт другой способ передачи
+            continue
         raise RuntimeError(last_err)
     raise RuntimeError(last_err)
 
 
 def _auth_problem_hint() -> str:
-    """Подсказка, если последняя ошибка похожа на проблему с ключом."""
     err = _LAST_ERROR[0].lower()
     markers = ("api key not valid", "invalid authentication credentials",
                "access_token_type_unsupported", "http 401", "http 403")
@@ -287,23 +292,26 @@ def _auth_problem_hint() -> str:
     return ""
 
 
+def _rate_limit_hint() -> str:
+    err = _LAST_ERROR[0].lower()
+    if "429" in err or "quota" in err:
+        return (" Похоже, превышен лимит бесплатного тарифа для выбранной "
+                "модели. Подождите немного или переключитесь на другую "
+                "модель (например, gemini-3.5-flash-lite с более высокими "
+                "лимитами).")
+    return ""
+
+
 def _problem_hints() -> str:
-    return _auth_problem_hint()
+    return _auth_problem_hint() + _rate_limit_hint()
 
 
 def _generate():
-    """Одна попытка собрать обзор:
-    1. Поиск свежих новостей в DuckDuckGo.
-    2. Перебор моделей Gemini с передачей им контекста новостей
-       (первая успешная запоминается на сессию).
-    Возвращает (текст, источники) или None; причина — в _LAST_ERROR.
-    """
-    # Шаг 1: поиск
-    news_context, sources = _search_duckduckgo()
+    """Поиск новостей -> перебор моделей Gemini -> (текст, источники)."""
+    news_context, sources = _collect_news()
     if not news_context:
-        print("DuckDuckGo не дал результатов, генерируем без свежих новостей")
+        print("Новости с aastocks.com не найдены, генерация без контекста")
 
-    # Шаг 2: Gemini
     api_key = _get_api_key()
     if not api_key:
         _LAST_ERROR[0] = "в секретах приложения не задан gemini_api_key"
@@ -332,7 +340,6 @@ def _generate():
 # ---------------- работа с листом market_daily ----------------------------
 @st.cache_data(ttl=READ_TTL, show_spinner=False)
 def _read_rows() -> list:
-    """Читает лист market_daily; при отсутствии создаёт его со шапкой."""
     try:
         ws = sheets_db._get_or_create_worksheet(SHEET_TAB)
         values = sheets_db._retry_api_call(ws.get_all_values)
@@ -361,7 +368,6 @@ def _read_rows() -> list:
 
 
 def _append_row(summary: str, sources: list) -> None:
-    """Добавляет строку сегодняшнего обзора в лист market_daily."""
     ws = sheets_db._get_or_create_worksheet(SHEET_TAB)
     now = _now_cn()
     sheets_db._retry_api_call(
@@ -374,8 +380,6 @@ def _append_row(summary: str, sources: list) -> None:
 
 
 def _delete_rows_for(date_str: str) -> None:
-    """Удаляет строки обзора за указанную дату (для принудительной
-    пересборки). Удаляем снизу вверх, чтобы номера строк не смещались."""
     try:
         ws = sheets_db._get_or_create_worksheet(SHEET_TAB)
         values = sheets_db._retry_api_call(ws.get_all_values)
@@ -392,7 +396,6 @@ def _delete_rows_for(date_str: str) -> None:
 
 
 def _row_for(rows: list, date_str: str):
-    """Последняя непустая строка за указанную дату."""
     row = None
     for r in rows:
         if r.get("date") == date_str and r.get("summary"):
@@ -401,14 +404,13 @@ def _row_for(rows: list, date_str: str):
 
 
 def _latest_row(rows: list):
-    """Самая свежая непустая строка (фолбэк на выходные/сбои)."""
     for r in reversed(rows):
         if r.get("summary"):
             return r
     return None
 
 
-# ---------------- отрисовка блока ------------------------------------------
+# ---------------- отрисовка ------------------------------------------------
 def _render_text(summary: str) -> None:
     for para in (p.strip() for p in summary.split("\n")):
         if para:
@@ -443,7 +445,6 @@ def _hint_no_key() -> str:
 
 
 def render_market_review() -> None:
-    """Рисует блок «Обзор рынка Китая» внизу главной страницы."""
     now = _now_cn()
     today_str = now.strftime("%Y-%m-%d")
     api_key = _get_api_key()
@@ -456,22 +457,21 @@ def render_market_review() -> None:
         st.subheader(f"Обзор рынка Китая: {_fmt_date(today_str)}")
         st.caption(
             "Короткий обзор A-shares за день: один раз в рабочий день после "
-            "закрытия торгов собирается из новостей DuckDuckGo через Gemini "
-            "и сохраняется в лист market_daily."
+            "закрытия торгов собирается из новостей aastocks.com (поиск "
+            "DuckDuckGo + RSS) через Gemini и сохраняется в лист market_daily."
         )
 
-        # --- генерация: ровно один вызов в рабочий день ---
         if (row is None and api_key and not failed_today
                 and _is_workday(now) and now.hour >= GENERATE_AFTER_BJT_HOUR):
             with st.spinner(
                     "Собираю сегодняшний обзор рынка "
-                    "(DuckDuckGo + Gemini, ~10-40 с)…"):
+                    "(aastocks.com + Gemini, ~10-40 с)…"):
                 result = _generate()
             if result is not None:
                 _read_rows.clear()
                 fresh = _row_for(_read_rows(), today_str)
                 if fresh is not None:
-                    row = fresh  # другой визит уже собрал — не дублируем
+                    row = fresh
                 else:
                     _append_row(result[0], result[1])
                     row = {
@@ -485,7 +485,6 @@ def render_market_review() -> None:
                 generated_failed = True
                 st.session_state[FAIL_FLAG] = today_str
 
-        # --- фолбэк на последний сохранённый обзор ---
         if row is None:
             row = _latest_row(rows)
             if row is not None:
@@ -507,7 +506,7 @@ def render_market_review() -> None:
             _render_sources(row.get("sources", ""))
             st.caption(
                 f"Собрано Gemini {row.get('created_at', '')} (Пекин) на основе "
-                "новостей DuckDuckGo. Текст можно поправить прямо в листе "
+                "новостей aastocks.com. Текст можно поправить прямо в листе "
                 "market_daily — изменения появятся здесь в течение "
                 "нескольких минут."
             )
@@ -530,12 +529,12 @@ def render_market_review() -> None:
                     "зайдите позже."
                 )
 
-        # --- ручное управление ---
         with st.expander("Управление обзором"):
             if api_key:
                 st.caption(
                     "Кнопка удаляет сегодняшнюю строку в market_daily и "
-                    "собирает обзор заново (DuckDuckGo + один вызов Gemini)."
+                    "собирает обзор заново (новости aastocks.com + один "
+                    "вызов Gemini)."
                 )
                 if st.button("Пересобрать обзор за сегодня"):
                     _delete_rows_for(today_str)
