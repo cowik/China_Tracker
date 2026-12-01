@@ -4,7 +4,7 @@ import plotly.graph_objects as go
 import pytz
 from datetime import date, datetime, timedelta
 
-from utils import sheets_db, data_fetch, returns, index_valuation, index_holdings
+from utils import sheets_db, data_fetch, returns, index_valuation, index_holdings, market_daily
 
 # ----- Page config with collapsed sidebar -----
 st.set_page_config(
@@ -395,5 +395,9 @@ def render_dashboard(series_options: dict):
     else:
         _holdings_table(holdings["df"])
         st.caption(holdings["caption"])
+
+    # ------------------------------------- daily LLM market review
+    st.divider()
+    market_daily.render_market_review()
 
 render_dashboard(series_options)
