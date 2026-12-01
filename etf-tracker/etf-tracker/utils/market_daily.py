@@ -6,25 +6,32 @@
 1. При загрузке главной страницы читается лист `market_daily`. Если на
    сегодня (по пекинскому времени) уже есть строка — показываем её.
 2. Если строки нет, сегодня рабочий день и по Пекину уже позже
-   GENERATE_AFTER_BJT_HOUR — собирается контекст новостей:
-   - поиск в DuckDuckGo с запросом, нацеленным на новости китайского
-     фондового рынка с aastocks.com;
-   - попытка прочитать RSS-ленту aastocks.com (если доступна).
-3. Полученный контекст передаётся в Gemini API с жёстким промптом,
-   который запрещает модели использовать собственные знания. Gemini
-   должна только пересказать и структурировать найденные новости.
+   GENERATE_AFTER_BJT_HOUR — собирается контекст новостей через
+   DuckDuckGo: несколько целевых запросов к проверенным китайским
+   финансовым порталам (aastocks, cls.cn, sina, jrj, futunn), которые
+   публикуют ежедневные обзоры рынка A-shares (收评 / 复盘).
+3. Полученный контекст передаётся в Gemini API с жёстким промптом
+   (grounding): модель обязана опираться ТОЛЬКО на предоставленные
+   новости и категорически не должна использовать собственные знания.
+   Задача — пересказ и структурирование фактов, а не генерация.
 4. Встроенный в Gemini инструмент `google_search` (grounding) НЕ
-   используется — поиск вынесен наружу.
+   используется: на бесплатном тарифе Google он недоступен для
+   моделей 3+ и вызывает HTTP 429. Поиск вынесен наружу.
 5. Неудачная попытка в этой сессии повторно не запускается;
    вручную можно пересобрать кнопкой «Пересобрать обзор».
 6. Выходные и праздники: показываем последний сохранённый обзор
    с явной пометкой его даты.
+
+Модели Gemini на бесплатном тарифе (декабрь 2026):
+- gemini-4-hydrogen — самая умная из бесплатных, лимиты ~20 запросов/день;
+- gemini-3.8-flash — стабильная, также бесплатная;
+- gemini-3.5-flash-lite — лёгкая, с более высокими лимитами.
+Hydrogen стоит первой; при 429 автоматически переходим к следующей.
 """
 from __future__ import annotations
 
 import datetime as dt
 
-import feedparser
 import requests
 import streamlit as st
 from ddgs import DDGS
@@ -42,8 +49,8 @@ READ_TTL = 300
 RU_WEEKDAYS = ["понедельник", "вторник", "среда", "четверг",
                "пятница", "суббота", "воскресенье"]
 
-# Очередь моделей: самая умная из доступных бесплатно.
-# При 429 автоматически пробуем следующую.
+# Очередь моделей: первая — самая умная из доступных бесплатно.
+# При 429 (превышение лимита) автоматически пробуем следующую.
 GEMINI_MODELS = [
     "gemini-4-hydrogen",     # самая умная, ~20 запросов/день на free tier
     "gemini-3.8-flash",      # стабильная, также бесплатная
@@ -56,35 +63,44 @@ GEMINI_URL = ("https://generativelanguage.googleapis.com/v1beta/models/"
 GEMINI_TIMEOUT = 120
 MAX_OUTPUT_TOKENS = 16384
 
-# Вероятные URL RSS-лент aastocks.com (публичной документации нет,
-# поэтому перебираем несколько вариантов).
-AASTOCKS_RSS_URLS = [
-    "https://www.aastocks.com/en/rss/news.xml",
-    "https://www.aastocks.com/tc/rss/news.xml",
-    "https://www.aastocks.com/rss/news.xml",
-    "http://www.aastocks.com/tc/stocks/news/rss.xml",
+# Целевые поисковые запросы: несколько китайских финпорталов,
+# которые публикуют ежедневные обзоры (收评 = итоги дня, 复盘 = разбор).
+# Используем оператор site: — это точнее, чем просто искать по ключам.
+SEARCH_TARGETS = [
+    "A股 收评 site:aastocks.com",
+    "A股 收评 site:cls.cn",
+    "A股 收盘 site:finance.sina.com.cn",
+    "A股 收评 site:jrj.com.cn",
+    "A股 复盘 site:futunn.com",
+    "A股 收评 site:eastmoney.com",
 ]
+SEARCH_MAX_PER_QUERY = 4   # сколько результатов брать по каждому запросу
 
-# Жёсткий промпт: запрещает Gemini использовать собственные знания
-# и требует опираться ТОЛЬКО на предоставленный контекст.
+# Жёсткий промпт-grounding: запрещает модели добавлять собственные знания.
 PROMPT_TMPL = (
     "<role>\n"
-    "Ты — аналитик, который строго следует предоставленному контексту. "
-    "Твоя задача — пересказать и структурировать новости, найденные в "
-    "источниках, без каких-либо домыслов, предположений или использования "
-    "собственных знаний.\n"
+    "Ты — аналитик, который составляет обзор строго на основе "
+    "предоставленных новостей. Твоя задача — пересказать и "
+    "структурировать факты, содержащиеся в контексте. Категорически "
+    "запрещено добавлять любую информацию из своих общих знаний, "
+    "придумывать цифры или делать выводы, которых нет в тексте.\n"
     "</role>\n\n"
-    "<constraints>\n"
-    "1. Опирайся ИСКЛЮЧИТЕЛЬНО на факты, которые прямо упомянуты в "
-    "контексте ниже. Не добавляй информацию из своих общих знаний.\n"
-    "2. Не делай выводов и не интерпретируй события, если это не следует "
-    "напрямую из текста новостей.\n"
-    "3. Если в контексте нет каких-то данных (например, процентов по "
-    "индексам), просто не упоминай их. Не придумывай цифры.\n"
-    "4. Если сегодня торгов не было (выходной или праздник в КНР), "
-    "укажи это и сделай обзор последнего завершённого торгового дня, "
-    "назвав его дату (если она есть в контексте).\n"
-    "</constraints>\n\n"
+    "<instructions>\n"
+    "1. Строгое следование контексту: используй ТОЛЬКО факты, цифры и "
+    "события, которые прямо упомянуты в блоке <context>. Если чего-то "
+    "нет в контексте — не упоминай это вообще.\n"
+    "2. Никаких домыслов: не интерпретируй события и не делай выводов, "
+    "если они не следуют напрямую из текста новостей. Твоя задача — "
+    "компиляция, а не анализ.\n"
+    "3. Работа с датами: если в контексте указано, что сегодня торгов "
+    "не было (выходной или праздник), сделай обзор за последний "
+    "завершённый торговый день и явно назови его дату, если она есть "
+    "в источниках.\n"
+    "4. Структура: составь связный текст из 5-7 предложений на русском "
+    "языке. Покрой динамику ключевых индексов (если есть), основные "
+    "драйверы и заметные секторы.\n"
+    "5. Стиль: плотный, фактический, без вводных фраз и маркетинга.\n"
+    "</instructions>\n\n"
     "<context>\n"
     "{news_context}\n"
     "</context>\n\n"
@@ -92,10 +108,7 @@ PROMPT_TMPL = (
     "Сегодня {date_ru} ({weekday_ru}), пекинское время {time}. "
     "На основе ТОЛЬКО предоставленного выше контекста составь краткий "
     "аналитический обзор китайского фондового рынка (A-shares) за "
-    "последний торговый день. Обзор должен быть на русском языке, "
-    "объёмом 5-7 предложений. Покрой: динамику ключевых индексов "
-    "(если есть в контексте), главные новости и драйверы, заметные "
-    "секторы. Текст должен быть плотным и фактическим, без вводных фраз.\n"
+    "последний торговый день.\n"
     "</task>"
 )
 
@@ -141,103 +154,55 @@ def _fmt_date(date_str: str) -> str:
 
 
 # ---------------- сбор контекста новостей ---------------------------------
-def _fetch_via_duckduckgo(max_results: int = 8) -> tuple[str, list]:
+def _fetch_via_duckduckgo() -> tuple[str, list]:
     """
-    Ищет новости китайского фондового рынка с aastocks.com через DDG.
-    Использует комбинацию оператора site: и ключевых слов.
+    Ищет ежедневные обзоры рынка A-shares по нескольким целевым
+    запросам к китайским финансовым порталам. Объединяет результаты,
+    убирает дубликаты по URL. Возвращает (context, sources).
     """
-    query = ("A-shares China stock market "
-             "(CSI 300 OR SSE Composite OR ChiNext) "
-             "site:aastocks.com")
-    try:
-        with DDGS() as ddgs:
-            results = list(ddgs.news(
-                query,
-                region="cn-zh",
-                timelimit="d",      # только за последний день
-                max_results=max_results,
-            ))
-    except Exception as e:
-        print(f"DuckDuckGo search failed: {e}")
-        return "", []
+    all_parts, all_sources = [], []
+    seen_urls = set()
 
-    if not results:
-        return "", []
-
-    parts = ["Новости с aastocks.com (DuckDuckGo, за последний день):"]
-    sources = []
-    for item in results:
-        title = (item.get("title") or "").strip()
-        body = (item.get("body") or "").strip()
-        url = (item.get("url") or "").strip()
-        if not title:
-            continue
-        if url:
-            sources.append(f"{title}|{url}")
-        parts.append(f"- {title}\n  {body}\n  Источник: {url}")
-    return "\n".join(parts), sources
-
-
-def _fetch_via_rss() -> tuple[str, list]:
-    """Пытается прочитать RSS-ленту aastocks.com."""
-    for rss_url in AASTOCKS_RSS_URLS:
+    for query in SEARCH_TARGETS:
         try:
-            feed = feedparser.parse(rss_url)
-            if feed.bozo and not feed.entries:
-                continue
-            entries = feed.entries[:5]
-            if not entries:
-                continue
-            parts = [f"Новости из RSS aastocks.com ({rss_url}):"]
-            sources = []
-            for entry in entries:
-                title = (entry.get("title") or "").strip()
-                summary = (entry.get("summary") or "").strip()
-                link = (entry.get("link") or "").strip()
-                if not title:
-                    continue
-                if link:
-                    sources.append(f"{title}|{link}")
-                parts.append(f"- {title}\n  {summary}\n  Источник: {link}")
-            return "\n".join(parts), sources
+            with DDGS() as ddgs:
+                results = list(ddgs.news(
+                    query,
+                    region="cn-zh",
+                    timelimit="d",  # только за последний день
+                    max_results=SEARCH_MAX_PER_QUERY,
+                ))
         except Exception as e:
-            print(f"RSS {rss_url} failed: {e}")
+            print(f"DDG search failed for '{query}': {e}")
             continue
-    return "", []
+
+        for item in results:
+            url = (item.get("url") or "").strip()
+            if not url or url in seen_urls:
+                continue
+            seen_urls.add(url)
+
+            title = (item.get("title") or "").strip()
+            body = (item.get("body") or "").strip()
+            if not title and not body:
+                continue
+
+            all_sources.append(f"{title or url}|{url}")
+            all_parts.append(
+                f"- {title or '(без заголовка)'}\n  {body}\n  Источник: {url}"
+            )
+
+    if not all_parts:
+        return "", []
+
+    header = ("Новости и обзоры с китайских финансовых порталов "
+              "(за последний день):\n")
+    return header + "\n".join(all_parts), all_sources
 
 
 def _collect_news() -> tuple[str, list]:
-    """Собирает контекст из DDG и RSS, объединяет и убирает дубликаты."""
-    contexts = []
-    all_sources = []
-
-    ddg_ctx, ddg_src = _fetch_via_duckduckgo()
-    if ddg_ctx:
-        contexts.append(ddg_ctx)
-        all_sources.extend(ddg_src)
-
-    rss_ctx, rss_src = _fetch_via_rss()
-    if rss_ctx:
-        contexts.append(rss_ctx)
-        all_sources.extend(rss_src)
-
-    # Дедупликация источников
-    seen, unique_sources = set(), []
-    for s in all_sources:
-        if s not in seen:
-            seen.add(s)
-            unique_sources.append(s)
-
-    # Если ни один источник не дал новостей — возвращаем заглушку,
-    # чтобы Gemini не генерировала обзор «из головы».
-    if not contexts:
-        return (
-            "Свежие новости с aastocks.com не найдены. "
-            "Пожалуйста, укажи в обзоре, что данные за сегодня недоступны.",
-            [],
-        )
-
-    return "\n\n".join(contexts), unique_sources
+    """Собирает контекст новостей из DuckDuckGo."""
+    return _fetch_via_duckduckgo()
 
 
 # ---------------- вызов Gemini --------------------------------------------
@@ -312,6 +277,11 @@ def _problem_hints() -> str:
 def _generate():
     """Сбор контекста -> перебор моделей Gemini -> (текст, источники)."""
     news_context, sources = _collect_news()
+
+    if not news_context:
+        _LAST_ERROR[0] = ("новости не найдены: DuckDuckGo не вернул "
+                          "результатов ни по одному целевому запросу")
+        return None
 
     api_key = _get_api_key()
     if not api_key:
@@ -458,16 +428,16 @@ def render_market_review() -> None:
         st.subheader(f"Обзор рынка Китая: {_fmt_date(today_str)}")
         st.caption(
             "Короткий обзор A-shares за день: один раз в рабочий день после "
-            "закрытия торгов собирается из новостей aastocks.com (поиск "
-            "DuckDuckGo + RSS) через Gemini в режиме строгого следования "
-            "контексту и сохраняется в лист market_daily."
+            "закрытия торгов собирается из ежедневных обзоров (收评) "
+            "китайских финансовых порталов через Gemini в режиме строгого "
+            "следования контексту и сохраняется в лист market_daily."
         )
 
         if (row is None and api_key and not failed_today
                 and _is_workday(now) and now.hour >= GENERATE_AFTER_BJT_HOUR):
             with st.spinner(
                     "Собираю сегодняшний обзор рынка "
-                    "(aastocks.com + Gemini, ~10-40 с)…"):
+                    "(DuckDuckGo + Gemini, ~10-40 с)…"):
                 result = _generate()
             if result is not None:
                 _read_rows.clear()
@@ -508,9 +478,9 @@ def render_market_review() -> None:
             _render_sources(row.get("sources", ""))
             st.caption(
                 f"Собрано Gemini {row.get('created_at', '')} (Пекин) на основе "
-                "новостей aastocks.com. Текст можно поправить прямо в листе "
-                "market_daily — изменения появятся здесь в течение "
-                "нескольких минут."
+                "ежедневных обзоров китайских финансовых порталов. Текст "
+                "можно поправить прямо в листе market_daily — изменения "
+                "появятся здесь в течение нескольких минут."
             )
         else:
             if not api_key:
@@ -535,8 +505,7 @@ def render_market_review() -> None:
             if api_key:
                 st.caption(
                     "Кнопка удаляет сегодняшнюю строку в market_daily и "
-                    "собирает обзор заново (новости aastocks.com + один "
-                    "вызов Gemini)."
+                    "собирает обзор заново (DuckDuckGo + один вызов Gemini)."
                 )
                 if st.button("Пересобрать обзор за сегодня"):
                     _delete_rows_for(today_str)
