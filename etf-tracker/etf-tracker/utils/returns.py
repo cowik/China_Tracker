@@ -282,14 +282,28 @@ def period_return(index_series: pd.Series, as_of, lookback_days: int | None, ytd
     return (end_val / start_val - 1) * 100.0
 
 
-def max_drawdown(index_series: pd.Series) -> float | None:
-    """Calculates the maximum peak-to-trough drawdown over the entire history of the provided series.
+DRAWDOWN_START = "2023-12-31"
+"""Max Drawdown in the comparison table is measured from this fixed date
+(end of 2023) to the latest available date - NOT over the full 10-year history,
+so old pre-2024 crashes no longer dominate the column."""
+
+
+def max_drawdown(index_series: pd.Series, start_date=None) -> float | None:
+    """Calculates the maximum peak-to-trough drawdown of the provided series.
+
+    start_date=None -> over the entire available history (old behaviour).
+    Otherwise only observations on/after start_date are used, i.e. the peak
+    is also searched inside that window only (a pre-window peak is ignored).
     Returns the value as a negative percentage (e.g., -15.5)."""
     if index_series.empty:
         return None
     s = index_series.sort_index().dropna()
     if s.empty:
         return None
+    if start_date is not None:
+        s = s[s.index >= pd.Timestamp(start_date)]
+        if s.empty:
+            return None
     
     running_max = s.cummax()
     drawdown = (s - running_max) / running_max
@@ -314,8 +328,9 @@ PERIOD_DEFS = {
 def comparison_row(index_series: pd.Series, as_of) -> dict:
     """Returns a dict of {period_label: pct_return} for the standard comparison-table periods.
     Includes YTD, computed from Jan 1 of the latest available date's year.
-    Includes Max Drawdown, calculated over the full available history."""
+    Includes Max Drawdown, calculated from DRAWDOWN_START (2023-12-31) to the
+    latest available date, not over the full history."""
     row = {label: period_return(index_series, as_of, days) for label, days in PERIOD_DEFS.items()}
     row["YTD"] = period_return(index_series, as_of, None, ytd=True)
-    row["Max Drawdown"] = max_drawdown(index_series)
+    row["Max Drawdown"] = max_drawdown(index_series, start_date=DRAWDOWN_START)
     return row
