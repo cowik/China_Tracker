@@ -10,5 +10,3 @@ baostock>=0.8.8
 efinance>=0.4.0
 pytz>=2023.3
 requests>=2.31
-feedparser>=6.0
-beautifulsoup4>=4.12
