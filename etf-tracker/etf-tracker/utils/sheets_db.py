@@ -231,6 +231,63 @@ def delete_portfolio(tab_name: str, label: str) -> None:
         write_df("portfolio_settings", settings)
     clear_caches()
 
+def _tab_exists(tab_name: str) -> bool:
+    """True if a worksheet with this name already exists in the spreadsheet
+    (never creates it - unlike _get_or_create_worksheet)."""
+    try:
+        ss = _get_spreadsheet()
+        _retry_api_call(ss.worksheet, tab_name)
+        return True
+    except gspread.WorksheetNotFound:
+        return False
+    except Exception:
+        return False
+
+def rename_portfolio(tab_name: str, old_label: str, new_label: str) -> None:
+    """Renames a portfolio's display label.
+
+    The internal positions tab (portfolioN_positions) is keyed by tab_name,
+    NOT by label, so positions, weights and purchase dates are never touched.
+    Only the tabs that reference portfolios BY LABEL are updated:
+    portfolios_meta, backtest_history, portfolio_settings, display_order,
+    dividends, transactions. Tabs that don't exist yet are skipped, so no
+    empty tabs get created as a side effect of renaming.
+    """
+    new_label = str(new_label).strip()
+    if not new_label:
+        raise ValueError("New name cannot be empty.")
+    if new_label == old_label:
+        return  # nothing to do
+
+    meta = read_df("portfolios_meta")
+    if meta.empty:
+        raise ValueError("No portfolios are configured.")
+    if new_label in set(meta["label"]):
+        raise ValueError(f"A portfolio named '{new_label}' already exists.")
+
+    meta.loc[meta["tab_name"] == tab_name, "label"] = new_label
+    write_df("portfolios_meta", meta)
+
+    for tab, col in (
+        ("backtest_history", "portfolio"),
+        ("portfolio_settings", "portfolio"),
+        ("display_order", "label"),
+        ("dividends", "portfolio"),
+        ("transactions", "portfolio"),
+    ):
+        if not _tab_exists(tab):
+            continue
+        df = read_df(tab)
+        if df.empty or col not in df.columns:
+            continue
+        mask = df[col] == old_label
+        if not mask.any():
+            continue
+        df.loc[mask, col] = new_label
+        write_df(tab, df)
+
+    clear_caches()
+
 def get_display_order() -> dict[str, int]:
     df = read_df("display_order")
     if df.empty:
