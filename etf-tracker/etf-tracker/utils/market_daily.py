@@ -36,19 +36,15 @@ GEMINI_URL = ("https://generativelanguage.googleapis.com/v1beta/models/"
 GEMINI_TIMEOUT = 120
 MAX_OUTPUT_TOKENS = 16384
 
-# Несколько зеркал RSSHub: публичный rsshub.app часто недоступен из
-# облачных сред (в т.ч. Streamlit Cloud), поэтому пробуем по очереди.
-# Эндпоинты ведут к лентам агентства CLS (телеграф и раздел фондового
-# рынка) и Wallstreetcn.
+# Прямые RSS-ленты китайских финансовых порталов (без RSSHub и зеркал).
+# Chinanews: финансовый раздел и общие срочные новости.
+# Sina Finance: несколько финансовых каналов (国内财经, 股市及时雨, общий финансовый).
 RSS_FEEDS = [
-    "https://rsshub.rssforever.com/cls/telegraph",
-    "https://rsshub.feeded.xyz/cls/telegraph",
-    "https://rsshub.pseudoyu.com/cls/telegraph",
-    "https://rss.shab.fun/cls/telegraph",
-    "https://rsshub.app/cls/telegraph",
-    "https://rsshub.rssforever.com/cls/depth/1003",
-    "https://rsshub.feeded.xyz/cls/depth/1003",
-    "https://rsshub.rssforever.com/wallstreetcn/live/global",
+    "https://www.chinanews.com.cn/rss/finance.xml",
+    "https://www.chinanews.com.cn/rss/scroll-news.xml",
+    "http://rss.sina.com.cn/finance/gncj.xml",
+    "http://rss.sina.com.cn/finance/jsy.xml",
+    "http://rss.sina.com.cn/news/allnews/finance.xml",
 ]
 RSS_TIMEOUT = 15
 RSS_MAX_ENTRIES = 10
@@ -88,7 +84,7 @@ PROMPT_TMPL = (
 )
 
 _LAST_ERROR: list = [""]
-_LAST_DEBUG: list = [""]     # краткий отчёт: какие ленты ответили, сколько записей
+_LAST_DEBUG: list = [""]
 FAIL_FLAG = "md_fail_date"
 MODEL_FLAG = "md_working_model"
 
@@ -138,8 +134,8 @@ def _strip_html(text: str) -> str:
 # ---------------- сбор контекста новостей ---------------------------------
 def _fetch_via_rss() -> tuple[str, list]:
     """
-    Пробует RSS-ленты из RSS_FEEDS. Возвращает (context, sources) и
-    параллельно пишет в _LAST_DEBUG отчёт о том, что ответило.
+    Пробует прямые RSS-ленты из списка RSS_FEEDS.
+    Возвращает (context, sources) и пишет диагностику в _LAST_DEBUG.
     """
     all_parts, all_sources = [], []
     seen_links = set()
@@ -432,11 +428,9 @@ def render_market_review() -> None:
             row = _latest_row(rows)
             if row is not None:
                 if generated_failed or failed_today:
-                    reason = ("Сегодняшний обзор собрать не удалось — "
-                              "показан предыдущий")
+                    reason = "Сегодняшний обзор собрать не удалось — показан предыдущий"
                 elif _is_workday(now) and now.hour < GENERATE_AFTER_BJT_HOUR:
-                    reason = ("Сегодняшний обзор появится после закрытия "
-                              "рынка — показан предыдущий")
+                    reason = "Сегодняшний обзор появится после закрытия рынка — показан предыдущий"
                 else:
                     reason = "Обзора за сегодня нет"
                 st.caption(f"{reason} ({_fmt_date(row['date'])}).")
@@ -453,8 +447,7 @@ def render_market_review() -> None:
             if not api_key:
                 st.caption(_hint_no_key())
             elif not _is_workday(now):
-                st.caption("Сегодня выходной — обзор соберётся в ближайший "
-                           "рабочий день.")
+                st.caption("Сегодня выходной — обзор соберётся в ближайший рабочий день.")
             elif now.hour < GENERATE_AFTER_BJT_HOUR:
                 st.caption(
                     "Сегодняшний обзор появится после закрытия рынка в "
