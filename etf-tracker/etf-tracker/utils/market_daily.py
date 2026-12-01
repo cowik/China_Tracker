@@ -6,10 +6,10 @@
 1. При загрузке главной страницы читается лист `market_daily`. Если на
    сегодня (по пекинскому времени) уже есть строка — показываем её.
 2. Если строки нет, сегодня рабочий день и по Пекину уже позже
-   GENERATE_AFTER_BJT_HOUR — собирается контекст новостей через
-   DuckDuckGo: несколько целевых запросов к проверенным китайским
-   финансовым порталам (aastocks, cls.cn, sina, jrj, futunn), которые
-   публикуют ежедневные обзоры рынка A-shares (收评 / 复盘).
+   GENERATE_AFTER_BJT_HOUR — собирается контекст новостей из RSS-лент
+   китайских финансовых порталов (через сервис RSSHub: ленты агентства
+   CLS и Wallstreetcn). Ленты загружаются по очереди, результаты
+   объединяются и дедуплицируются по ссылке.
 3. Полученный контекст передаётся в Gemini API с жёстким промптом
    (grounding): модель обязана опираться ТОЛЬКО на предоставленные
    новости и категорически не должна использовать собственные знания.
@@ -31,10 +31,11 @@ Hydrogen стоит первой; при 429 автоматически пере
 from __future__ import annotations
 
 import datetime as dt
+import re
 
+import feedparser
 import requests
 import streamlit as st
-from ddgs import DDGS
 
 from utils import sheets_db
 
@@ -63,18 +64,16 @@ GEMINI_URL = ("https://generativelanguage.googleapis.com/v1beta/models/"
 GEMINI_TIMEOUT = 120
 MAX_OUTPUT_TOKENS = 16384
 
-# Целевые поисковые запросы: несколько китайских финпорталов,
-# которые публикуют ежедневные обзоры (收评 = итоги дня, 复盘 = разбор).
-# Используем оператор site: — это точнее, чем просто искать по ключам.
-SEARCH_TARGETS = [
-    "A股 收评 site:aastocks.com",
-    "A股 收评 site:cls.cn",
-    "A股 收盘 site:finance.sina.com.cn",
-    "A股 收评 site:jrj.com.cn",
-    "A股 复盘 site:futunn.com",
-    "A股 收评 site:eastmoney.com",
+# RSS-ленты, которые пробуем по очереди. Все URL — ASCII, без китайских
+# символов. Используется RSSHub как мост к китайским финпорталам.
+RSS_FEEDS = [
+    "https://rsshub.app/cls/telegraph",       # оперативные новости CLS
+    "https://rsshub.app/cls/depth/1003",      # CLS: раздел фондового рынка
+    "https://rsshub.app/cls/depth/1000",      # CLS: важные новости
+    "https://rsshub.app/wallstreetcn/live/global",  # Wallstreetcn: live
 ]
-SEARCH_MAX_PER_QUERY = 4   # сколько результатов брать по каждому запросу
+RSS_TIMEOUT = 20          # сек на загрузку одной ленты
+RSS_MAX_ENTRIES = 10      # сколько последних записей брать из каждой ленты
 
 # Жёсткий промпт-grounding: запрещает модели добавлять собственные знания.
 PROMPT_TMPL = (
@@ -153,56 +152,63 @@ def _fmt_date(date_str: str) -> str:
     return f"{RU_WEEKDAYS[d.weekday()]}, {d.day:02d}.{d.month:02d}"
 
 
+def _strip_html(text: str) -> str:
+    """Убирает HTML-теги из текста новости."""
+    if not text:
+        return ""
+    return re.sub(r"<[^>]+>", "", text).strip()
+
+
 # ---------------- сбор контекста новостей ---------------------------------
-def _fetch_via_duckduckgo() -> tuple[str, list]:
+def _fetch_via_rss() -> tuple[str, list]:
     """
-    Ищет ежедневные обзоры рынка A-shares по нескольким целевым
-    запросам к китайским финансовым порталам. Объединяет результаты,
-    убирает дубликаты по URL. Возвращает (context, sources).
+    Последовательно пробует RSS-ленты из списка RSS_FEEDS.
+    Возвращает объединённый контекст и список источников.
     """
     all_parts, all_sources = [], []
-    seen_urls = set()
+    seen_links = set()
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; ChinaTracker/1.0)"}
 
-    for query in SEARCH_TARGETS:
+    for rss_url in RSS_FEEDS:
         try:
-            with DDGS() as ddgs:
-                results = list(ddgs.news(
-                    query,
-                    region="cn-zh",
-                    timelimit="d",  # только за последний день
-                    max_results=SEARCH_MAX_PER_QUERY,
-                ))
+            resp = requests.get(rss_url, timeout=RSS_TIMEOUT, headers=headers)
+            if resp.status_code != 200:
+                print(f"RSS {rss_url}: HTTP {resp.status_code}")
+                continue
+            feed = feedparser.parse(resp.content)
         except Exception as e:
-            print(f"DDG search failed for '{query}': {e}")
+            print(f"RSS {rss_url} failed: {e}")
             continue
 
-        for item in results:
-            url = (item.get("url") or "").strip()
-            if not url or url in seen_urls:
-                continue
-            seen_urls.add(url)
+        entries = feed.entries[:RSS_MAX_ENTRIES]
+        if not entries:
+            continue
 
-            title = (item.get("title") or "").strip()
-            body = (item.get("body") or "").strip()
-            if not title and not body:
+        for entry in entries:
+            link = (entry.get("link") or "").strip()
+            if not link or link in seen_links:
                 continue
+            seen_links.add(link)
 
-            all_sources.append(f"{title or url}|{url}")
+            title = (entry.get("title") or "Без заголовка").strip()
+            summary = _strip_html(
+                entry.get("summary") or entry.get("description") or ""
+            )
+            all_sources.append(f"{title}|{link}")
             all_parts.append(
-                f"- {title or '(без заголовка)'}\n  {body}\n  Источник: {url}"
+                f"- {title}\n  {summary}\n  Источник: {link}"
             )
 
     if not all_parts:
         return "", []
 
-    header = ("Новости и обзоры с китайских финансовых порталов "
-              "(за последний день):\n")
+    header = "Новости с китайских финансовых порталов (RSS):\n"
     return header + "\n".join(all_parts), all_sources
 
 
 def _collect_news() -> tuple[str, list]:
-    """Собирает контекст новостей из DuckDuckGo."""
-    return _fetch_via_duckduckgo()
+    """Собирает контекст новостей из RSS-лент."""
+    return _fetch_via_rss()
 
 
 # ---------------- вызов Gemini --------------------------------------------
@@ -279,8 +285,8 @@ def _generate():
     news_context, sources = _collect_news()
 
     if not news_context:
-        _LAST_ERROR[0] = ("новости не найдены: DuckDuckGo не вернул "
-                          "результатов ни по одному целевому запросу")
+        _LAST_ERROR[0] = ("новости не найдены: ни одна RSS-лента не "
+                          "вернула записей")
         return None
 
     api_key = _get_api_key()
@@ -428,16 +434,16 @@ def render_market_review() -> None:
         st.subheader(f"Обзор рынка Китая: {_fmt_date(today_str)}")
         st.caption(
             "Короткий обзор A-shares за день: один раз в рабочий день после "
-            "закрытия торгов собирается из ежедневных обзоров (收评) "
-            "китайских финансовых порталов через Gemini в режиме строгого "
-            "следования контексту и сохраняется в лист market_daily."
+            "закрытия торгов собирается из новостей китайских финансовых "
+            "порталов (по RSS) через Gemini в режиме строгого следования "
+            "контексту и сохраняется в лист market_daily."
         )
 
         if (row is None and api_key and not failed_today
                 and _is_workday(now) and now.hour >= GENERATE_AFTER_BJT_HOUR):
             with st.spinner(
                     "Собираю сегодняшний обзор рынка "
-                    "(DuckDuckGo + Gemini, ~10-40 с)…"):
+                    "(RSS + Gemini, ~10-40 с)…"):
                 result = _generate()
             if result is not None:
                 _read_rows.clear()
@@ -478,9 +484,9 @@ def render_market_review() -> None:
             _render_sources(row.get("sources", ""))
             st.caption(
                 f"Собрано Gemini {row.get('created_at', '')} (Пекин) на основе "
-                "ежедневных обзоров китайских финансовых порталов. Текст "
-                "можно поправить прямо в листе market_daily — изменения "
-                "появятся здесь в течение нескольких минут."
+                "новостей китайских финансовых порталов. Текст можно "
+                "поправить прямо в листе market_daily — изменения появятся "
+                "здесь в течение нескольких минут."
             )
         else:
             if not api_key:
@@ -505,7 +511,7 @@ def render_market_review() -> None:
             if api_key:
                 st.caption(
                     "Кнопка удаляет сегодняшнюю строку в market_daily и "
-                    "собирает обзор заново (DuckDuckGo + один вызов Gemini)."
+                    "собирает обзор заново (RSS + один вызов Gemini)."
                 )
                 if st.button("Пересобрать обзор за сегодня"):
                     _delete_rows_for(today_str)
