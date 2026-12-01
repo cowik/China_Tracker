@@ -137,7 +137,7 @@ INDEX_PE_CONFIG = [
     {"key": "hk_bio",  "label": "Биотехнологии Гонконга",               "source": "hk_etf",  "etf": "159892"},
     {"key": "csi1000", "label": "Китайские акции малой капитализации",  "source": "csindex", "code": "000852"},
     {"key": "new_energy", "label": "Новая энергетика Китая",            "source": "composite"},
-    {"key": "stable",  "label": "Устойчивые компании Китая",            "source": "csindex", "code": "930939"},
+    {"key": "stable",  "label": "Эффективные компании Китая",           "source": "csindex", "code": "930939"},
     {"key": "value",   "label": "Недооценённые компании Китая",         "source": "csindex", "code": "931052"},
 ]
 
