@@ -387,20 +387,51 @@ elif section == "Backtest history upload":
 
 elif section == "Manage Portfolios":
     st.subheader("Manage Portfolios")
-    st.caption("Add new portfolios or delete existing ones. Deleted portfolios cannot be recovered.")
+    st.caption(
+        "Add, rename or delete portfolios. Renaming changes only the display "
+        "name - positions, backtest history, rebalancing settings and display "
+        "order all stay attached to the portfolio. Deleted portfolios cannot "
+        "be recovered."
+    )
     with st.form("add_portfolio_form"):
         new_label = st.text_input("New Portfolio Name")
         submitted = st.form_submit_button("Add Portfolio")
         if submitted and new_label:
-            sheets_db.add_portfolio(new_label)
-            st.success(f"Added portfolio: {new_label}")
-            st.rerun()
+            new_label = new_label.strip()
+            if new_label in list(PORTFOLIOS.values()):
+                st.error(f"A portfolio named “{new_label}” already exists.")
+            else:
+                sheets_db.add_portfolio(new_label)
+                st.success(f"Added portfolio: {new_label}")
+                st.rerun()
     st.divider()
     st.write("**Existing Portfolios:**")
+    existing_labels = list(PORTFOLIOS.values())
     for tab, label in PORTFOLIOS.items():
-        col1, col2 = st.columns([4, 1])
+        col1, col2, col3 = st.columns([3.1, 2.4, 1])
         col1.write(f"{label} (`{tab}`)")
-        if col2.button("Delete", key=f"del_{tab}"):
+        with col2:
+            with st.form(f"rename_form_{tab}"):
+                new_name = st.text_input(
+                    "New name", placeholder=label, label_visibility="collapsed",
+                )
+                rename_clicked = st.form_submit_button("Rename", use_container_width=True)
+            if rename_clicked:
+                new_name = (new_name or "").strip()
+                if not new_name:
+                    st.error("Enter a new name first.")
+                elif new_name == label:
+                    st.info("That is already this portfolio's name.")
+                elif new_name in existing_labels:
+                    st.error(f"A portfolio named “{new_name}” already exists.")
+                else:
+                    try:
+                        sheets_db.rename_portfolio(tab, label, new_name)
+                        st.success(f"Renamed: {label} → {new_name}")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Rename failed: {e}")
+        if col3.button("Delete", key=f"del_{tab}"):
             sheets_db.delete_portfolio(tab, label)
             st.warning(f"Deleted {label}")
             st.rerun()
