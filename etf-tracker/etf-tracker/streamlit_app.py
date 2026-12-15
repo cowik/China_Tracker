@@ -333,25 +333,48 @@ def render_dashboard(series_options: dict):
     try:
         with st.spinner("Fetching index valuations (once per day after market close)…"):
             pe_df = index_valuation.get_pe_table()
+            risk_df = index_valuation.get_risk_table()
         if not pe_df.empty:
             # median column as text: "45.12" or "—". Wind overrides show up
             # exactly like the official csindex medians - no markers.
             med_col: list[str] = []
+            beta_col: list[str] = []
+            vol_col: list[str] = []
+            risk_by_key = {}
+            if not risk_df.empty:
+                risk_by_key = {str(r["index_key"]): r
+                               for _, r in risk_df.iterrows()}
             for _, r in pe_df.iterrows():
                 med = r.get("pe_median")
                 if med is None or pd.isna(med):
                     med_col.append("—")
                 else:
                     med_col.append(f"{float(med):.2f}")
+                rk = risk_by_key.get(str(r["index_key"]))
+                beta = rk.get("beta") if rk is not None else None
+                vol = rk.get("vol_annual") if rk is not None else None
+                beta_col.append(
+                    "—" if beta is None or pd.isna(beta)
+                    else f"{float(beta):.2f}")
+                vol_col.append(
+                    "—" if vol is None or pd.isna(vol)
+                    else f"{float(vol):.1f}%")
             display_df = pe_df.set_index("label")[["pe"]].copy()
             display_df.columns = ["P/E (TTM)"]
             display_df["Медиана P/E, 5 лет"] = med_col
+            display_df["Бета (к CSI 300)"] = beta_col
+            display_df["Волатильность, % год."] = vol_col
             display_df.index.name = None
             styled_pe = display_df.style.format({"P/E (TTM)": "{:.2f}"}, na_rep="—")
             st.table(styled_pe)
             st.caption(
                 "Это TTM P/E индекса на основе данных из публичных китайских "
-                "финансовых агрегаторов."
+                "финансовых агрегаторов. Бета — к индексу CSI 300 (у самого "
+                "CSI 300 равна 1,00), волатильность — годовая по дневным "
+                "доходностям; окно — с начала 2024 года по последнюю дату. "
+                "Ряды: индексы — официальные закрытия (csindex.com.cn / "
+                "hq.cnindex.com.cn), строки Гонконга и «Новая энергетика» — "
+                "их ETF на A-share в юанях (с реинвестированием)."
             )
         else:
             st.info("Index valuation data is not available right now.")
