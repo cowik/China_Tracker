@@ -756,7 +756,14 @@ def _composite_blend_close(start: str, end: str) -> pd.Series:
         s = _etf_close_history(part["etf"], start, end)
         if s.empty:
             return pd.Series(dtype=float)
-        parts.append(s)
+        # FIX: give each part a UNIQUE column name. All three Series arrive
+        # named "close" (set_index("date")["close"] in get_prices_batch),
+        # and pd.concat(axis=1) over three identically-named Series builds
+        # duplicate 'close' columns; rets["close"] then returns the whole
+        # DataFrame instead of one column, and _beta_vol crashed on it
+        # (TypeError: 'str' object is not callable), taking the entire P/E
+        # table down. Renaming to the ETF code makes the columns unique.
+        parts.append(s.rename(part["etf"]))
     df = pd.concat(parts, axis=1, join="inner").dropna()
     if df.empty or df.shape[1] != len(parts):
         return pd.Series(dtype=float)
@@ -775,6 +782,13 @@ def _beta_vol(close: pd.Series, bench: pd.Series,
     """(бета, годовая волатильность в %) по дневным простым доходностям,
     выровненным по общим датам с бенчмарком. (None, None), если общих
     дней меньше min_obs или дисперсия бенчмарка нулевая."""
+    # safety net: a single-column DataFrame (e.g. assembled from
+    # identically-named Series) is squeezed to a Series so that a type
+    # quirk upstream can never crash the whole table
+    if isinstance(close, pd.DataFrame):
+        close = close.iloc[:, 0]
+    if isinstance(bench, pd.DataFrame):
+        bench = bench.iloc[:, 0]
     if close is None or bench is None or close.empty or bench.empty:
         return None, None
     df = pd.concat([close.rename("s"), bench.rename("b")],

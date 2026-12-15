@@ -729,8 +729,7 @@ def _caption(index_key: str, date: str) -> str:
         src = (f"топ-10 портфеля ETF {cfg['etf']} по отчёту на {date} "
                f"(hsi.com.hk не отдаёт данные по прямому запросу)")
     return (f"Веса: {src}. Названия — английские, "
-            f"описания — редакционные, на русском. "
-            f"Обновляется раз в месяц.")
+            f"описания — редакционные, на русском.")
 
 
 @st.cache_data(ttl=21600, show_spinner=False)
@@ -793,8 +792,7 @@ def _composite_new_energy_holdings() -> Optional[dict]:
     caption = ("Стратегия «Новая энергетика Китая» — композитная: три ETF "
                "(159326 · 159009 · 562960). В каждой секции — топ-"
                f"{COMPOSITE_TOP_N} крупнейших акций подлежащего индекса по "
-               "официальным файлам csindex.com.cn / cnindex.com.cn. "
-               "Обновляется раз в месяц.")
+               "официальным файлам csindex.com.cn / cnindex.com.cn.")
     return {"composite": True, "sections": sections, "caption": caption}
 
 
