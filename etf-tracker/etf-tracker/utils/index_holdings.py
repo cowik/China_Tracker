@@ -17,13 +17,15 @@ Data sources (all free, all verified):
   underlying index (931994 / 399266 / 931897) - the same weight files as
   above, cached under the ne_* keys.
 
-English names for CNI/HK stocks and Russian descriptions are curated
-dictionaries keyed by stock code (codes are stable identifiers). Companies
-that enter the top-10 after a rebalancing show their name and weight; the
-description is looked up in DESCRIPTIONS_RU — a code without a dictionary
-entry shows "—" until the dictionary is updated by hand (no generation,
-no API keys; the dictionaries are simply kept in sync with the live top-10s
-at every release).
+English names and Russian descriptions are curated dictionaries keyed by
+stock code (codes are stable identifiers). EN_NAMES wins at RENDER time,
+so a name cached in Chinese (or an ugly all-caps form from a weight file)
+is always replaced by the curated English one. A company that enters the
+top-10 after a rebalancing shows its name and weight; the description is
+looked up in DESCRIPTIONS_RU — a code without a dictionary entry shows "—"
+until the dictionary is updated by hand (no generation, no API keys; the
+dictionaries are simply kept in sync with the live top-10s at every
+release).
 
 Refresh policy: once a month per index is enough (CSI/CNI weight files are
 month-end, ETF reports are quarterly; a monthly check catches both).
@@ -232,6 +234,7 @@ EN_NAMES = {
     "600011": "Huaneng Power International",
     "600023": "Zhejiang Zheneng Electric Power",
     "600027": "Huadian Power International",
+    "600025": "Huaneng Lancang River Hydropower",
     # --- ChiNext New Energy (399266), no English in the CNI file ---
     "300124": "Inovance Technology",
     "300274": "Sungrow Power",
@@ -250,6 +253,8 @@ EN_NAMES = {
     "300759": "Pharmaron",
     "601233": "Tongkun Group",
     "600601": "Founder Technology",
+    "601665": "Qilu Bank",
+    "600885": "Hongfa Technology",
     # --- CSI Guosen Value (931052) ---
     "603565": "Zhonggu Logistics",
     "603939": "Yifeng Pharmacy",
@@ -261,6 +266,21 @@ EN_NAMES = {
     "300979": "Huali Industrial Group",
     "000902": "Xinyangfeng",
     "601919": "COSCO Shipping Holdings",
+    "600887": "Yili Group",
+    "300628": "Yealink Network Technology",
+    "300770": "Guangdong South New Media",
+    # --- CSI 1000 (000852): display forms for the current top-10 members
+    #     (the weight file's own English names are long, all-caps or
+    #     concatenated; EN_NAMES wins at render time) ---
+    "002428": "Yunnan Germanium",
+    "000636": "Fenghua Advanced Technology",
+    "601208": "Sichuan EM Technology",
+    "688536": "3PEAK",
+    "688630": "Circuit Fabology Microelectronics Equipment",
+    "600206": "GRINM Advanced Materials",
+    "002222": "Castech",
+    "688409": "Shenyang Fortune Precision Equipment",
+    "688146": "PERIC Special Gases (CSSC)",
 }
 
 
@@ -708,8 +728,8 @@ def _caption(index_key: str, date: str) -> str:
     else:
         src = (f"топ-10 портфеля ETF {cfg['etf']} по отчёту на {date} "
                f"(hsi.com.hk не отдаёт данные по прямому запросу)")
-    return (f"Веса: {src}. Названия — официальные английские, "
-            f"описания — редакционные. "
+    return (f"Веса: {src}. Названия — английские, "
+            f"описания — редакционные, на русском. "
             f"Обновляется раз в месяц.")
 
 
@@ -785,7 +805,8 @@ def _decorate(index_key: str, snap: dict, top_n: int = TOP_N) -> dict:
     for i, r in enumerate(rows, 1):
         data.append({
             "№": i,
-            "Компания": r.get("en_name") or "—",
+            "Компания": EN_NAMES.get(r["code"])
+                        or str(r.get("en_name") or "").strip() or "—",
             "Тикер": _ticker(r["code"], is_hk),
             "Вес, %": round(float(r["weight"]), 2),
             "Описание": DESCRIPTIONS_RU.get(r["code"], "—"),
