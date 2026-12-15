@@ -75,6 +75,25 @@ the aggregate earnings) - the same convention Wind/Danjuan use. ~1-2 s.
 The composite row blends its parts' medians with the same portfolio formula
 as its P/E (1 / sum(w_i / median_i)); if any part's median is unknown, it
 shows "-" as well.
+
+RISK METRICS (beta + annualized volatility), rendered as extra columns of
+the P/E table:
+- window: from 2024-01-01 to the last completed trading day (daily closes);
+- beta is measured against CSI 000300 (the app's benchmark); the CSI 300
+  row itself is therefore exactly 1.00;
+- annualized volatility = std(daily returns) * sqrt(252), in % a year;
+- price series: CSI rows - the OFFICIAL daily closes of the same csindex
+  index-perf endpoint that serves the P/E (field `close`); CNI rows - the
+  official hq.cnindex getIndexDailyDataWithDataFormat (OHLCV daily files;
+  close verified against Tencent ifzq and the cnindex /index/search snapshot;
+  may lag the close by up to one day - the incomplete bar of today is
+  dropped via the same last-completed-trading-day rule as everywhere else);
+  Hong Kong rows - their A-share-listed tracker ETFs (qfq closes in CNY via
+  the existing data_fetch chain); the composite row - daily returns of its
+  three ETFs blended with the SAME weights as its P/E (Google-Sheets weights
+  or equal thirds), spliced into a cumulative index.
+Fewer than RISK_MIN_OBS common days with the benchmark (or a failed source)
+-> the cell shows "-".
 Daily P/E snapshots keep accumulating in `pe_cache` exactly as before
 (append-only). They are no longer turned into a displayed "median" - a
 2-week "median" was misleading (it sat below the current P/E whenever the
@@ -612,6 +631,200 @@ def _composite_new_energy_median(weights: list[float],
     if inv_sum <= 0:
         return None
     return 1.0 / inv_sum
+
+
+# --------------------------------------------------------------------------- #
+# Risk metrics: beta vs CSI 300 + annualized volatility (daily closes),
+# shown as extra columns of the P/E table
+# --------------------------------------------------------------------------- #
+RISK_WINDOW_START = "2024-01-01"   # окно: с начала 2024 года по последнюю дату
+RISK_BENCH_CODE = "000300"        # бенчмарк беты: CSI 300
+RISK_MIN_OBS = 120                # минимум общих торговых дней с бенчмарком
+TRADING_DAYS_YEAR = 252           # годовая нормировка волатильности
+
+
+def _risk_end_date() -> str:
+    """Последний завершённый торговый день (то же правило 17:30, что везде
+    в приложении) — незавершённая свеча сегодня отбрасывается."""
+    try:
+        return data_fetch._get_last_trading_day()
+    except Exception:
+        return datetime.now(BEIJING_TZ).strftime("%Y-%m-%d")
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _csindex_close_history(code: str, start: str, end: str) -> pd.Series:
+    """Официальные дневные закрытия CSI-индекса: тот же эндпоинт
+    csindex-home/perf/index-perf, что отдаёт P/E (поле `close`). ВАЖНО:
+    на длинных окнах эндпоинт молча обрезает ответ, теряя самые свежие
+    дни (проверено 15.12.2026: окно 2024-01-01..2026-12-15 возвращало
+    данные только до 11.12, тогда как окно одного декабря — до 15.12),
+    поэтому диапазон запрашивается сегментами по <=400 календарных дней
+    и объединяется. Пустой Series при неудаче."""
+    out: dict = {}
+    cur = pd.Timestamp(start)
+    stop = pd.Timestamp(end)
+    while cur <= stop:
+        seg_end = min(cur + pd.Timedelta(days=400) - pd.Timedelta(days=1), stop)
+        r = _get("https://www.csindex.com.cn/csindex-home/perf/index-perf"
+                 f"?indexCode={code}"
+                 f"&startDate={cur.strftime('%Y%m%d')}"
+                 f"&endDate={seg_end.strftime('%Y%m%d')}")
+        if r is not None:
+            try:
+                data = r.json().get("data") or []
+                for row in data:
+                    d = str(row.get("tradeDate") or "").strip()[:10].replace("-", "")
+                    c = row.get("close")
+                    if len(d) == 8 and c not in (None, 0, "0"):
+                        try:
+                            out[pd.Timestamp(
+                                f"{d[:4]}-{d[4:6]}-{d[6:8]}")] = float(c)
+                        except (TypeError, ValueError):
+                            continue
+            except Exception:
+                pass
+        cur = seg_end + pd.Timedelta(days=1)
+        time.sleep(0.2)  # лёгкий темп между сегментами
+    if not out:
+        return pd.Series(dtype=float)
+    s = pd.Series(out, dtype=float).sort_index()
+    return s[~s.index.duplicated(keep="last")]
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _cnindex_close_history(code: str, start: str, end: str) -> pd.Series:
+    """Официальные дневные закрытия CNI-индекса (hq.cnindex,
+    getIndexDailyDataWithDataFormat — те самые «OHLCV daily files»
+    cnindex). Формат строки: [дата, close, ...], закрытие — элемент 1
+    (свёрено с ifzq и /index/search); строки идут от свежих к старым.
+    Может отставать на день — незавершённая свеча отбрасывается фильтром
+    end. Пустой Series при неудаче."""
+    try:
+        r = requests.get(
+            "http://hq.cnindex.com.cn/market/market/getIndexDailyDataWithDataFormat",
+            params={"indexCode": code, "startDate": start, "endDate": end,
+                    "frequency": "day"},
+            headers=UA, timeout=20)
+        rows = ((r.json() or {}).get("data") or {}).get("data") or []
+    except Exception:
+        return pd.Series(dtype=float)
+    out = {}
+    for row in rows or []:
+        if not isinstance(row, (list, tuple)) or len(row) < 2:
+            continue
+        d = str(row[0]).strip()[:10]
+        try:
+            c = float(row[1])
+        except (TypeError, ValueError):
+            continue
+        if len(d) == 10 and c > 0:
+            out[pd.Timestamp(d)] = c
+    if not out:
+        return pd.Series(dtype=float)
+    s = pd.Series(out, dtype=float).sort_index()
+    return s[~s.index.duplicated(keep="last")]
+
+
+def _etf_close_history(etf: str, start: str, end: str) -> pd.Series:
+    """Qfq-цены (юань, с реинвестированием) ETF на A-share через существующий
+    слой data_fetch (price_cache в Google Sheets + цепочка yfinance ->
+    Tencent -> Eastmoney), срез [start, end]. Пустой Series при неудаче."""
+    try:
+        got = data_fetch.get_prices_batch(
+            [{"ticker": etf, "asset_type": "etf", "inception_date": None}])
+    except Exception:
+        return pd.Series(dtype=float)
+    s = (got or {}).get(etf)
+    if s is None or s.empty:
+        return pd.Series(dtype=float)
+    s = s.sort_index()
+    s = s[~s.index.duplicated(keep="last")]
+    return s[(s.index >= pd.Timestamp(start)) & (s.index <= pd.Timestamp(end))]
+
+
+def _composite_blend_close(start: str, end: str) -> pd.Series:
+    """Ряд «цены» композита «Новая энергетика»: дневные доходности трёх
+    ETF, взвешенные теми же весами, что и его P/E (веса из портфеля в
+    Google Sheets, иначе равные), склеенные в кумулятивный ряд с общих
+    дат всех трёх. pct_change обратно даёт те же дневные доходности
+    (кроме самой первой — она уходит в базу ряда), так что бета и
+    волатильность считаются той же формулой, что и для остальных строк."""
+    weights = _new_energy_weights() or [1.0 / 3.0] * len(NEW_ENERGY_PARTS)
+    parts = []
+    for part in NEW_ENERGY_PARTS:
+        s = _etf_close_history(part["etf"], start, end)
+        if s.empty:
+            return pd.Series(dtype=float)
+        parts.append(s)
+    df = pd.concat(parts, axis=1, join="inner").dropna()
+    if df.empty or df.shape[1] != len(parts):
+        return pd.Series(dtype=float)
+    rets = df.pct_change().dropna()
+    blend = None
+    for w, col in zip(weights, rets.columns):
+        contrib = rets[col] * w
+        blend = contrib if blend is None else blend + contrib
+    if blend is None or blend.empty:
+        return pd.Series(dtype=float)
+    return (1.0 + blend).cumprod()
+
+
+def _beta_vol(close: pd.Series, bench: pd.Series,
+              min_obs: int = RISK_MIN_OBS):
+    """(бета, годовая волатильность в %) по дневным простым доходностям,
+    выровненным по общим датам с бенчмарком. (None, None), если общих
+    дней меньше min_obs или дисперсия бенчмарка нулевая."""
+    if close is None or bench is None or close.empty or bench.empty:
+        return None, None
+    df = pd.concat([close.rename("s"), bench.rename("b")],
+                   axis=1, join="inner").dropna()
+    if len(df) < 2:
+        return None, None
+    rets = df.pct_change().dropna()
+    if len(rets) < min_obs:
+        return None, None
+    rs, rb = rets["s"], rets["b"]
+    var_b = float(rb.var())
+    if var_b <= 0:
+        return None, None
+    beta = float(rs.cov(rb) / var_b)
+    vol = float(rs.std(ddof=1)) * (TRADING_DAYS_YEAR ** 0.5) * 100.0
+    return beta, vol
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_risk_table() -> pd.DataFrame:
+    """DataFrame[index_key, label, beta, vol_annual]: бета к CSI 300 и
+    годовая волатильность (%), окно RISK_WINDOW_START .. последний
+    завершённый торговый день. Источники рядов — см. докстринг модуля.
+    None в ячейке -> в интерфейсе отображается «—»."""
+    start, end = RISK_WINDOW_START, _risk_end_date()
+    bench = _csindex_close_history(RISK_BENCH_CODE, start, end)
+    rows = []
+    for cfg in INDEX_PE_CONFIG:
+        close = pd.Series(dtype=float)
+        try:
+            src = cfg.get("source")
+            if src == "csindex":
+                close = _csindex_close_history(cfg["code"], start, end)
+            elif src == "cnindex":
+                close = _cnindex_close_history(cfg["code"], start, end)
+            elif src in ("hk_etf", "danjuan"):
+                etf = cfg.get("etf") or cfg.get("etf_fallback")
+                if etf:
+                    close = _etf_close_history(etf, start, end)
+            elif src == "composite":
+                close = _composite_blend_close(start, end)
+        except Exception:
+            close = pd.Series(dtype=float)
+        beta = vol = None
+        if close is not None and not close.empty and not bench.empty:
+            beta, vol = _beta_vol(close, bench)
+        rows.append({"index_key": cfg["key"], "label": cfg["label"],
+                     "beta": beta, "vol_annual": vol})
+    return pd.DataFrame(
+        rows, columns=["index_key", "label", "beta", "vol_annual"])
 
 
 # --------------------------------------------------------------------------- #
