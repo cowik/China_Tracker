@@ -1,222 +1,304 @@
-# My Portfolio & ETF Tracker
+# China Portfolio & ETF Tracker
 
-A personal, single-user dashboard for tracking two China A-share model portfolios
-(weight-based) and a watchlist of China-listed ETFs. Free to run, hosted on
-Streamlit Community Cloud, data stored in a private Google Sheet.
+> **EN summary.** A personal, single-user Streamlit dashboard for China A-share investing: weight-based model portfolios with total-return tracking, an ETF watchlist, index valuation (P/E TTM, 5-year median, beta vs CSI 300, annualized volatility) for 13 indices/strategies, and top-10 index constituents with English names and Russian descriptions. Runs free on Streamlit Community Cloud; user data lives in a private Google Sheet; market data comes from free public sources (BaoStock, yfinance, Tencent, Eastmoney, official csindex/cnindex APIs) — no API keys.
 
----
+Личный дашборд для инвестора в китайский рынок. На главной странице четыре блока:
 
-## 1. How this works (read this first)
+| Блок | Что показывает |
+|---|---|
+| **График доходности** | Совокупную доходность (total return) портфеля или ETF; периоды 5D, 1M, 3M, 6M, YTD, 1Y, 2Y, 3Y, 5Y, Max; наложение бенчмарка CSI 300 одной галочкой |
+| **Сравнительная таблица** | Доходности за 1D, 1W, 1M, 3M, 6M, YTD, 1Y, 2Y и максимальную просадку; последней строкой — CSI 300; зелёный/красный цвет по знаку |
+| **Оценка и история** | P/E (TTM), медиана P/E за 5 лет, бета к CSI 300 и годовая волатильность по 13 индексам и стратегиям |
+| **Состав индексов — топ-10** | Топ-10 компаний выбранного индекса: вес (с полосой прогресса), тикер, английское название, короткое описание на русском |
 
-**Weight-based portfolios, not share counts.** Each portfolio position is a
-*target weight* (%), not a literal share count. This means "dividend
-reinvestment" can't be a literal "buy N more shares with cash" transaction
-(there's no cash balance in a weight model). Instead, each holding's price
-history is pulled *dividend-adjusted* ("hfq" in Chinese market data) - a
-standard technique that already bakes in the effect of reinvesting that
-holding's own dividends. Every dividend is still auto-detected and logged
-for your visibility on the Manage page - it just isn't what drives the math.
+Эксплуатация бесплатная: Streamlit Community Cloud (бесплатный тариф), Google Sheets (приватная таблица), рыночные данные — из публичных источников. В репозитории не хранится никаких данных о реальных позициях — только код; всё пользовательское содержимое лежит в вашей Google-таблице.
 
-**Backtest + live, stitched together.** You can upload a backtest as an
-index series starting at 100 (e.g. from a spreadsheet model or another
-tool). The *last date* in that upload becomes the hand-off point: from
-there forward, the app tracks your actual current positions/weights day by
-day, chained on with no jump at the seam. If you never upload a backtest,
-live tracking just starts from your earliest position's purchase date.
-
-**Rebalancing.** Each portfolio has a rebalancing setting (none / monthly /
-quarterly / every 6 months / annually) you choose on the Manage page. With
-"none", it's buy-and-hold at your original target weights (they'll drift
-over time as prices move). With a rebalancing frequency chosen, all
-positions reset back to their target weights on that schedule. Rebalancing
-happens on calendar-month anniversaries of your live-tracking start date,
-not literal trading-desk timing - a deliberate simplification.
-
-**One important trade-off:** if you edit a portfolio's weights today, the
-*entire* historical chart recalculates as if you'd always held the new
-weights (from the live-tracking start date forward) rather than freezing
-performance at the moment you made the edit. This is simpler to build and
-reason about. If you'd like true point-in-time tracking instead (freezing
-history at each edit), that's a solid future upgrade - just ask.
-
-**Chart timeframes:** 5D, 1M, 3M, 6M, YTD, 1Y, 5Y, Max. There's no 1-Day
-zoom button, since that needs intraday minute data which is a much less
-reliable free data source - not worth it for a daily-check dashboard. The
-comparison table still includes a 1-Day return column (computed from daily
-closes, which is robust).
-
-**Data source honesty:** all market data comes from `akshare`, which pulls
-from public (unofficial) Eastmoney/Sina endpoints, free with no API key.
-These occasionally change their site structure and break a function - see
-[Section 4](#4-if-something-breaks) if that happens.
+Интерфейс смешанный: шапка, график и админка — на английском, блоки «Оценка и история» и «Состав индексов» — на русском.
 
 ---
 
-## 2. Repo structure
+## 1. Страницы и разделы
+
+### Главная (`streamlit_app.py`)
+
+- **График** — выбор серии (портфели, ETF из вотчлиста, CSI 300), выбор периода, наложение CSI 300 (пунктир, ребейз в 0% на начало выбранного окна). Все серии портфелей и ETF — совокупный доход (изменение цены + реинвестированные дивиденды); линия CSI 300 — ценовой доход без дивидендов, о чём сказано в подписи под заголовком.
+- **Сравнительная таблица** — все серии сразу; просадка считается от 31.12.2023 до последней даты (а не за всю историю — старые обвалы не доминируют в колонке).
+- **Оценка и история** — таблица P/E с колонками «P/E (TTM)», «Медиана P/E, 5 лет», «Бета (к CSI 300)», «Волатильность, % год.». Недоступное значение показывается как «—» и повторно запрашивается при следующем обновлении. Подпись под таблицей объясняет методику.
+- **Состав индексов** — выпадающий список индексов (те же 13 позиций, что и в P/E) и таблица топ-10: №, компания, тикер, вес, описание. Для композитной стратегии «Новая энергетика Китая» — три секции (по одной на каждый ETF), в каждой топ-3 акций подлежащего индекса.
+
+### Manage (`pages/1_Manage.py`, доступ по паролю)
+
+Разделы в боковом меню:
+
+| Раздел | Что делает |
+|---|---|
+| Портфели (динамический список) | Редактор позиций: тикер, название, тип (stock / etf), целевой вес %, дата покупки. Контроль суммы весов (предупреждение при отклонении от 100%). Выбор частоты ребалансировки. Кнопка **Rebalance** — фиксация live-результата в бэктест (см. ниже) |
+| Watchlist ETFs | Список ETF для наблюдения (тикер + название) — попадают в график и сравнительную таблицу |
+| Backtest history upload | Загрузка исторического бэктеста из Excel (колонки Date, Portfolio, Index Value; старт со 100). Имена портфелей должны совпадать точно; запятая как десятичный разделитель обрабатывается |
+| Manage Portfolios | Добавление, переименование и удаление портфелей. Переименование меняет только отображаемое имя — позиции, бэктест, настройки и порядок остаются привязаны к портфелю. Удаление стирает и вкладку с позициями, и историю — необратимо |
+| Reorder Items | Порядок отображения серий в выпадающем списке и таблице главной страницы |
+| Export Chart to Excel | Выгрузка любой серии за период в .xlsx: лист с данными (дата, значение индекса, доходность %) + лист с родной Excel-диаграммой |
+
+### Repair (`pages/2_Repair.py`, доступ по паролю)
+
+Восстановление портфелей, чьи вкладки с позициями целы в Google-таблице, но по какой-то причине выпали из реестра `portfolios_meta` (его читает главная страница). Предлагает имена на основе сохранённого бэктеста/настроек, показывает тикеры каждого «осиротевшего» портфеля перед восстановлением; есть обратная операция — исключить строку из реестра, не трогая данные.
+
+### Доступ
+
+Главная страница не требует пароля — ссылку можно открыть с любого устройства (просмотр, без редактирования). Manage и Repair закрыты паролем из секретов Streamlit.
+
+---
+
+## 2. Как считается доходность портфелей
+
+**Портфели задаются весами, а не количеством акций.** Каждая позиция — целевой вес в процентах. «Реинвестирование дивидендов» в такой модели — не отдельная операция (нет денежного остатка), а свойство ряда цен: история каждой бумаги подтягивается в скорректированном виде (с учётом дивидендов и сплитов), что математически эквивалентно реинвестированию дивидендов этой же бумагой в неё саму. Отдельный лог дивидендов не ведётся.
+
+**Склейка бэктеста и live-режима.** Можно загрузить бэктест как ряд индекса со стартом от 100 (например, из табличной модели). Последняя дата загруженного ряда становится точкой стыковки: дальше приложение ежедневно достраивает индекс по текущим позициям и весам, сшивая ряды без скачка на шве. Если бэктест не загружать, live-отсчёт просто начинается с даты покупки самой ранней позиции.
+
+**Ребалансировка.** У каждого портфеля своя настройка: нет / ежемесячно / ежеквартально / раз в полгода / ежегодно. «Нет» — buy-and-hold на стартовых весах (они дрейфуют с ценами). С заданной частотой позиции сбрасываются к целевым весам; даты ребалансировки — календарные «годовщины» начала live-отсчёта (месяц в месяц), а не биржевые дни — сознательное упрощение.
+
+**Ручная фиксация (кнопка Rebalance).** Считает live-индекс до выбранной даты и записывает результат в бэктест-историю портфеля. Зачем: она «замораживает» прошлое. Если после фиксации изменить веса, пересчитается только период после даты фиксации — история до неё уже не перепишется.
+
+**Компромисс, о котором стоит помнить.** Без фиксации изменение весов сегодня пересчитывает весь live-отрезок истории «как будто новые веса были всегда». Это проще и предсказуемее; точный point-in-time учёт даёт связка «Rebalance → правка весов».
+
+**Метрики таблицы.** Доходности за период берутся по последним доступным закрытиям — выходные и праздники обрабатываются автоматически (берётся ближайшая более ранняя доступная дата). Максимальная просадка — с 31.12.2023 до последней даты, минимум ищется от максимума внутри этого окна.
+
+---
+
+## 3. Оценка индексов: P/E, медиана, бета, волатильность
+
+### Список строк и источники текущего P/E
+
+| Строка | Индекс / стратегия | Код | Источник P/E (TTM) |
+|---|---|---|---|
+| Возможности Китая | CSI 300 | 000300 | официальный API csindex.com.cn |
+| Полупроводники | CNI Semiconductor | 980017 | официальный API cnindex.com.cn |
+| ИИ | CSI AI | 931071 | csindex |
+| Робототехника | CNI Robot | 980022 | cnindex |
+| Космические технологии | CNI Commercial Satellite | 980018 | cnindex |
+| Автопром | CSI 800 Autos | H30015 | csindex |
+| Дивидендные акции Гонконга | Hang Seng High Dividend Low Vol (прокси — ETF 159545) | — | расчёт по полному составу ETF |
+| Техсектор Гонконга | Hang Seng TECH | HKHSTECH | Danjuan; резерв — расчёт по ETF 513180 |
+| Биотехнологии Гонконга | Hang Seng Biotech (прокси — ETF 159892) | — | расчёт по полному составу ETF |
+| Китайские акции малой капитализации | CSI 1000 | 000852 | csindex |
+| Новая энергетика Китая | композит ETF 159326 + 159009 + 562960 (индексы: CSI Grid Equipment 931994 / ChiNext New Energy 399266 / CSI Green Power 931897) | — | расчёт по частям |
+| Эффективные компании Китая | CSI 500 Quality Growth | 930939 | csindex |
+| Недооценённые компании Китая | CSI Guosen Value | 931052 | csindex |
+
+- **CSI-строки**: поле `peg` публичного эндпоинта csindex — это публикуемое ежедневно после закрытия значение скользящего P/E; это же источник официальной истории P/E для медианы.
+- **CNI-строки**: поле `peDynamic` официального API cnindex — то же число, что сайт cnindex показывает в колонке скользящего P/E.
+- **Гонконгские строки без официального фида**: P/E считается по полному составу ETF-прокси (полугодовые отчёты, Eastmoney F10) и котировкам Tencent gtimg: Σ капитализация / Σ прибыль (TTM). Убыточные компании включены — их убыток уменьшает агрегированную прибыль (конвенция Wind/Danjuan).
+- **Композит «Новая энергетика Китая»**: P/E = 1 / Σ(wᵢ / P/Eᵢ) — как у одного портфеля: суммарная капитализация к суммарной прибыли. Веса берутся из вашего портфеля с тем же названием в Google-таблице (если все три ETF там есть), иначе — равные трети.
+
+### Медиана P/E за 5 лет (приоритет механизмов)
+
+1. **Ручные значения из терминала Wind** — вкладка `wind_medians` Google-таблицы (колонки key, median_pe, note). Ключ — либо ключ строки (`semi`, `new_energy`, `hk_tech`, …), либо код индекса/ETF (`399266`, `159545`, `000300`). Работает для любой строки и перекрывает всё остальное.
+2. **CSI-строки** (и CSI-части композита) — медиана официальной дневной истории P/E с csindex (один запрос на индекс). Молодые индексы (931994 с 09.2022, 931897 с 04.2022) — медиана по существующему окну; минимум 250 наблюдений, иначе «—».
+3. **CNI-строки** — медиана по реконструированной истории `data/cni_pe_history.csv`.
+4. **Гонконгские строки** — медиана по реконструированной истории `data/hk_pe_history.csv`.
+
+Медиана композита смешивается из медиан частей той же портфельной формулой; если хоть одна часть неизвестна — «—».
+
+### Бета и волатильность
+
+- Окно: с 01.01.2024 по последний завершённый торговый день, дневные закрытия.
+- Бета — к CSI 300 (по определению у самого CSI 300 равна 1,00); если общих торговых дней с бенчмарком меньше 120 — «—».
+- Волатильность = СКО дневных доходностей × √252, % годовых.
+- Ряды цен: CSI-строки — официальные закрытия csindex; CNI-строки — официальные дневные данные hq.cnindex; гонконгские строки и композит — их ETF на A-share в юанях (с реинвестированием), у композита дневные доходности трёх ETF смешиваются с теми же весами, что и P/E.
+
+### Топ-10 компаний
+
+- CSI-индексы — официальный месячный файл весов csindex (XLS, содержит официальные английские названия).
+- CNI-индексы — официальный файл состава cnindex (XLSX).
+- Гонконг — топ-10 портфеля ETF-трекера по квартальным отчётам (Eastmoney F10), т.к. hsi.com.hk не отдаёт данные по прямому запросу.
+- Названия компаний — на английском (поправочный словарь `EN_NAMES` в `utils/index_holdings.py` выигрывает при отображении — китайские и «крикливые» заглавные формы из файлов заменяются на аккуратные), описания — редакционные, на русском (словарь `DESCRIPTIONS_RU` там же). Компания, впервые попавшая в топ-10 после пересмотра состава, показывает название и вес сразу, а описание — «—», пока словарь не дополнят вручную.
+- Обновление состава — не чаще раза в месяц (31 день); снапшоты пишутся в `holdings_cache`; при сбое источника отдаётся последний закэшированный снапшот.
+
+---
+
+## 4. Источники рыночных данных
+
+Все источники бесплатные, без ключей и регистраций. Для каждого ряда есть цепочка резервов — сбой одного источника не рушит дашборд:
+
+| Данные | Основной | Резервы (по порядку) |
+|---|---|---|
+| Цены акций (скорректированные закрытия) | BaoStock (adjustflag=2) | BaoStock (adjustflag=3) → yfinance → Tencent ifzq → Eastmoney push2his |
+| Цены ETF | yfinance | Tencent ifzq → Eastmoney |
+| История CSI 300 (с 2005 г., ценовой индекс) | Tencent ifzq | BaoStock → Eastmoney |
+| Торговый календарь | BaoStock | упрощённое правило «будний день = торговый» |
+| P/E и закрытия CSI-индексов | csindex.com.cn | — |
+| P/E и закрытия CNI-индексов | cnindex.com.cn / hq.cnindex.com.cn | — |
+| P/E Hang Seng TECH | Danjuan (Xueqiu) | расчёт по составу ETF 513180 |
+| Состав ETF для гонконгских строк | Eastmoney F10 (отчёты) | — |
+| Котировки HK-акций (P/E, капитализация) | Tencent gtimg | — |
+| Веса топ-10 CSI / CNI | официальные файлы csindex / cnindex | — |
+
+Технические заметки: неудачный логин BaoStock не отменяет пакет акций — каждая бумага идёт по своей цепочке дальше; Tencent публикует дневную свечу сразу после закрытия (за часы до вечернего обновления BaoStock), что закрывает проблему «свежий бар появляется только поздним вечером»; тикеры биржи Пекина (префиксы 4/8/9) поддерживаются в резервных источниках. Тикер нормализуется к 6-значному коду (суффиксы .SH/.SZ/.SS срезаются), биржа определяется по первой цифре кода.
+
+---
+
+## 5. Кэширование и частота обновления
+
+- **Правило 17:30 по Пекину**: до 17:30 текущий день не считается завершённым — данные за «сегодня» не запрашиваются, незавершённая свеча отбрасывается везде (цены, P/E, бета).
+- **Постоянный кэш в Google-таблице** (вкладки только дописываются, никогда не перезаписываются): `price_cache` — цены позиций и ETF (акции — с даты покупки, ETF — за 10 лет), `index_price_cache` — история CSI 300 с 2005 года, `pe_cache` — дневные снапшоты P/E и медиан, `holdings_cache` — месячные снапшоты топ-10. Благодаря этому повторные запуски не ходят за всей историей заново — докачивается только недостающий хвост.
+- **In-memory кэш Streamlit**: чтение вкладок — 15 минут; загрузка цен и P/E-таблица — 1 час; медианы csindex и топ-10 — 6 часов.
+- **Автообновление**: дашборд перерисовывается каждые 30 минут. Если после закрытия рынка данные отстают (источник лагает), кэш сбрасывается и страница перезапускается — не чаще одного раза в ~25 минут, пока данные не догонят.
+- **P/E-снапшот**: живые источники опрашиваются, как правило, один раз в день после закрытия; остальное время суток значение берётся из `pe_cache`.
+
+---
+
+## 6. Структура репозитория
 
 ```
-etf-tracker/
-├── streamlit_app.py          # main dashboard: chart + comparison table
-├── pages/
-│   └── 1_Manage.py           # password-protected admin area
-├── utils/
-│   ├── data_fetch.py         # akshare wrappers + caching
-│   ├── sheets_db.py          # Google Sheets read/write
-│   ├── returns.py            # backtest chaining, rebalancing, return math
-│   └── auth.py                # password check
-├── data/
-│   └── backtest_template.xlsx # blank template for the backtest upload
-├── requirements.txt
-├── .streamlit/secrets.toml.example  # shows the shape of secrets - not real ones
-└── .gitignore
+China_Tracker/                        # корень репозитория
+├── .devcontainer/devcontainer.json   # запуск в GitHub Codespaces (порт 8501)
+└── etf-tracker/etf-tracker/          # приложение (этот каталог)
+    ├── streamlit_app.py              # главная страница: график, таблицы, P/E, топ-10
+    ├── chart_export.py               # общие помощники выгрузки в Excel
+    ├── pages/
+    │   ├── 1_Manage.py               # админка (портфели, вотчлист, бэктест, экспорт)
+    │   └── 2_Repair.py               # восстановление «осиротевших» портфелей
+    ├── utils/
+    │   ├── auth.py                   # парольная защита Manage/Repair
+    │   ├── data_fetch.py             # цены: цепочки источников + кэши
+    │   ├── returns.py                # математика портфелей: индексы, ребалансировка, склейка, метрики
+    │   ├── sheets_db.py              # Google Sheets: чтение/запись, реестр портфелей, ретраи
+    │   ├── index_valuation.py        # P/E, медианы, бета, волатильность
+    │   └── index_holdings.py         # топ-10 составов: источники, кэш, словари названий
+    ├── data/
+    │   ├── backtest_template.xlsx    # пустой шаблон загрузки бэктеста
+    │   ├── cni_pe_history.csv        # реконструированная 5-летняя история P/E CNI-индексов
+    │   └── hk_pe_history.csv         # то же для трёх гонконгских строк
+    ├── tools/
+    │   ├── compute_cni_pe_history.py # офлайн-пересчёт cni_pe_history.csv
+    │   └── compute_hk_pe_history.py  # офлайн-пересчёт hk_pe_history.csv
+    └── requirements.txt
 ```
-
-No real holdings data lives in this repo - everything is in your private
-Google Sheet, referenced only by an ID + credential stored in Streamlit's
-secrets manager (never committed to GitHub).
 
 ---
 
-## 3. Setup: step by step
+## 7. Google-таблица: вкладки
 
-### Step A - Create a GitHub account & repository
+Одна приватная таблица, всё приложение — в её вкладках (создаются автоматически с заголовками при первом обращении):
 
-1. Go to [github.com](https://github.com) and sign up (free) if you don't have an account.
-2. Click the **+** icon (top right) → **New repository**.
-3. Name it e.g. `etf-tracker`. Set it to **Private**. Click **Create repository**.
-4. On the new repo's page, click **uploading an existing file**.
-5. Drag in every file and folder from this project (keep the folder
-   structure - `pages/`, `utils/`, `data/`, etc. GitHub's uploader preserves
-   folder paths if you drag a whole folder from your computer).
-6. Scroll down, click **Commit changes**.
+| Вкладка | Колонки | Кто пишет |
+|---|---|---|
+| portfolios_meta | tab_name, label | Manage (реестр портфелей) |
+| portfolioN_positions | ticker, name, asset_type, weight, purchase_date | Manage |
+| watchlist_etfs | ticker, name | Manage |
+| backtest_history | date, portfolio, index_value | Manage (загрузка бэктеста, Rebalance) |
+| portfolio_settings | portfolio, rebalance_frequency | Manage |
+| display_order | label, sort_order | Manage |
+| price_cache | ticker, asset_type, date, close | приложение, append-only |
+| index_price_cache | ticker, date, close | приложение, append-only |
+| pe_cache | date, index_key, pe | приложение, append-only |
+| holdings_cache | index_key, date, code, en_name, weight | приложение, append-only |
+| wind_medians | key, median_pe, note | вручную (значения из Wind) |
+| dividends, transactions | — | зарезервированы, приложением не заполняются |
 
-You now have your code on GitHub, privately.
+Чтение защищено ретраями (до 4 попыток с экспоненциальной задержкой при ошибках Google API), тикеры нормализуются при чтении (только цифры, добивка до 6 знаков), десятичные запятые приводятся к точке.
 
-### Step B - Create a Google Sheet + service account (for data storage)
+---
 
-1. Go to [sheets.google.com](https://sheets.google.com), create a **new
-   blank spreadsheet**. Name it anything, e.g. "Portfolio Tracker Data".
-2. Copy the **Sheet ID** from its URL: `https://docs.google.com/spreadsheets/d/`**`THIS_LONG_ID_PART`**`/edit`. Save it somewhere - you'll paste it into secrets soon.
-3. Go to [console.cloud.google.com](https://console.cloud.google.com). Sign in with the same Google account. Create a new project (top left dropdown → **New Project**), name it anything, click **Create**.
-4. With that project selected, go to **APIs & Services → Library**. Search
-   **Google Sheets API**, click it, click **Enable**. Repeat for **Google
-   Drive API**.
-5. Go to **APIs & Services → Credentials**. Click **Create Credentials →
-   Service account**. Give it any name, click **Create and Continue**, then
-   **Continue**, then **Done** (skip the optional role/access steps).
-6. Click on the service account you just created. Go to the **Keys** tab →
-   **Add Key → Create new key → JSON**. This downloads a `.json` file - keep
-   it safe, you'll need values from it in Step D.
-7. Copy the service account's email address (looks like
-   `something@your-project.iam.gserviceaccount.com` - it's in the JSON file
-   as `client_email`, and also shown on the service account's page).
-8. Back in your Google Sheet, click **Share**, paste that service account
-   email, give it **Editor** access, uncheck "notify people", click **Share**.
+## 8. Развёртывание с нуля
 
-### Step C - Create a Streamlit Community Cloud account
+### Шаг A — репозиторий GitHub
 
-1. Go to [share.streamlit.io](https://share.streamlit.io) and sign in with
-   your GitHub account (free).
-2. Click **Create app** → **From an existing repo**.
-3. Choose your `etf-tracker` repository, branch `main`, main file path
-   `streamlit_app.py`.
-4. Before clicking Deploy, click **Advanced settings**.
+Создайте репозиторий (можно публичный — данных о позициях в коде нет) и загрузите файлы с сохранением структуры папок (`pages/`, `utils/`, `data/`, `tools/`, `.devcontainer/`).
 
-### Step D - Fill in secrets
+### Шаг B — Google Sheet и сервисный аккаунт
 
-Still in Advanced settings, there's a **Secrets** box. Paste this in,
-filling in your own values (use `.streamlit/secrets.toml.example` in the
-repo as a reference for the exact shape):
+1. На [sheets.google.com](https://sheets.google.com) создайте пустую таблицу (например, «Portfolio Tracker Data»).
+2. Скопируйте ID таблицы из URL: `https://docs.google.com/spreadsheets/d/`**`ЭТОТ_ДЛИННЫЙ_ID`**`/edit`.
+3. На [console.cloud.google.com](https://console.cloud.google.com) создайте проект, включите в нём **Google Sheets API** и **Google Drive API**.
+4. APIs & Services → Credentials → Create Credentials → **Service account** (роль можно не давать).
+5. В сервисном аккаунте: Keys → Add Key → Create new key → **JSON** — скачается файл со всеми нужными значениями.
+6. Откройте таблицу → Поделиться → вставьте email сервисного аккаунта (`…@…iam.gserviceaccount.com`) с правами редактора.
+
+### Шаг C — Streamlit Community Cloud
+
+1. На [share.streamlit.io](https://share.streamlit.io) войдите через GitHub-аккаунт.
+2. New app → из вашего репозитория, ветка `main`, **main file path: `etf-tracker/etf-tracker/streamlit_app.py`**.
+3. Перед Deploy откройте Advanced settings — там поле Secrets.
+
+### Шаг D — секреты
+
+Вставьте в Secrets (значения — из JSON-файла шага B5, кроме двух первых):
 
 ```toml
-admin_password = "choose-your-own-password-here"
+admin_password = "ваш-пароль-на-Manage"
 
-google_sheet_id = "paste-the-sheet-id-from-step-B2-here"
+google_sheet_id = "ID-таблицы-из-шага-B2"
 
 [gcp_service_account]
 type = "service_account"
-project_id = "paste-from-the-json-file"
-private_key_id = "paste-from-the-json-file"
-private_key = "paste-the-whole-private_key-value-from-the-json-file-including-BEGIN-END-lines"
-client_email = "paste-from-the-json-file"
-client_id = "paste-from-the-json-file"
+project_id = "из-json"
+private_key_id = "из-json"
+private_key = "весь-ключ-целиком-вместе-со-строками-BEGIN/END"
+client_email = "из-json"
+client_id = "из-json"
 auth_uri = "https://accounts.google.com/o/oauth2/auth"
 token_uri = "https://oauth2.googleapis.com/token"
 auth_provider_x509_cert_url = "https://www.googleapis.com/oauth2/v1/certs"
-client_x509_cert_url = "paste-from-the-json-file"
+client_x509_cert_url = "из-json"
 universe_domain = "googleapis.com"
 ```
 
-Open the JSON file you downloaded in Step B6 with any text editor - every
-value above (except `admin_password` and `google_sheet_id`) has a matching
-key in that file. Copy each one across, keeping the quote marks.
+### Шаг E — первый запуск
 
-Choose your own `admin_password` - this protects the Manage page.
+1. Откройте выданный URL вида `yourname-china-tracker.streamlit.app`. При первом запуске автоматически создаются два портфеля по умолчанию: «Возможности Китая» и «Возможности Китая. Специальная 2».
+2. Зайдите в Manage, введите пароль, добавьте позицию (например: тикер `600519`, тип `stock`, вес `100`, дата покупки) и нажмите Save changes.
+3. Вернитесь на главную — серия появится в списке и таблице.
+4. ETF добавляются так же (тип `etf`) или в Watchlist — для наблюдения без портфеля.
 
-Click **Save**, then **Deploy**. First deploy takes a few minutes while it
-installs everything.
+### Локальный запуск / GitHub Codespaces
 
-### Step E - First run checklist
-
-Once deployed:
-1. Open the app's URL (Streamlit gives you one, like `yourname-etf-tracker.streamlit.app`).
-2. It should say "No portfolios or watchlist ETFs set up yet."
-3. Go to the **Manage** page (left sidebar), enter your admin password.
-4. Add one real position (e.g. ticker `600519`, weight `100`, a cost basis,
-   a purchase date) to Portfolio 1 and click **Save changes**.
-5. Go back to the main dashboard - you should see it appear in the chart
-   dropdown and comparison table within a few seconds.
-6. If you see a red warning about a data fetch failing, see
-   [Section 4](#4-if-something-breaks) below - it's very likely a live
-   akshare hiccup, not something wrong with your setup.
+В репозитории есть `.devcontainer/devcontainer.json`: Codespaces сам ставит зависимости и поднимает `streamlit run etf-tracker/etf-tracker/streamlit_app.py` на порту 8501. Для локального запуска: `pip install -r requirements.txt`, создайте `.streamlit/secrets.toml` с теми же секретами и выполните `streamlit run etf-tracker/etf-tracker/streamlit_app.py`.
 
 ---
 
-## 4. If something breaks
+## 9. Повседневное использование
 
-The app is built to fail gracefully - a broken ticker or a flaky data
-source shows a warning message instead of crashing the whole dashboard.
-If you see repeated errors mentioning `akshare`, `stock_zh_a_hist`,
-`fund_etf_hist_em`, `stock_fhps_detail_em`, or similar:
-
-- This almost always means Eastmoney/Sina (the underlying free data
-  sources) changed something on their end, and the `akshare` package needs
-  updating or its function signature changed slightly.
-- Come back to an LLM (this one or an agent like Claude Code) with: (a) the
-  exact error message/traceback, and (b) this project's files. Say
-  "akshare function X is failing with this error, please fix it" - it's
-  usually a small, contained fix in `utils/data_fetch.py`.
+- **Открыть сайт** — просто перейдите по URL (бесплатное приложение засыпает без посетителей и просыпается за несколько секунд).
+- **Изменить позиции** — Manage → портфель → правьте таблицу прямо в браузере → Save changes.
+- **Ребалансировка** — выпадающий список над таблицей позиций.
+- **Зафиксировать историю перед правкой весов** — Manage → портфель → Rebalance (выберите дату фиксации) → затем меняйте веса.
+- **Добавить ETF для наблюдения** — Manage → Watchlist ETFs.
+- **Загрузить бэктест** — Manage → Backtest history upload → скачайте шаблон, заполните (строка на дату, индекс от 100), загрузите.
+- **Выгрузить график в Excel** — Manage → Export Chart to Excel → выберите серию и период.
+- **Поправить медиану P/E по Wind** — впишите строку во вкладку `wind_medians` (key + median_pe); приложение подхватит при следующем обновлении.
+- **Порядок серий** — Manage → Reorder Items.
 
 ---
 
-## 5. How to use this (plain-language guide)
+## 10. Обслуживание
 
-**Opening the site:** just visit your Streamlit app URL any time - bookmark
-it. It may take a few seconds to "wake up" if nobody's visited in a while
-(free tier apps sleep when idle).
+- **Обновление кода** — просто закоммитьте новые файлы в GitHub; Streamlit Cloud переразвернёт приложение за минуту-две.
+- **Обновление CSV-историй P/E** — периодически перезапускайте офлайн-инструменты и коммитьте обновлённые файлы:
+  `python tools/compute_cni_pe_history.py` и `python tools/compute_hk_pe_history.py` (нужен `akshare`, который не входит в requirements приложения; сценарии работы — в докстрингах). Каждый инструмент сам валидирует результат по официальному текущему P/E (расхождение последнего дня ~1–2%).
+- **Новые компании в топ-10** — после пересмотра состава индекса дополните словари `EN_NAMES` / `DESCRIPTIONS_RU` в `utils/index_holdings.py` (пока описания нет, показывается «—»).
+- **Новые индексы в таблице P/E** — добавьте запись в `INDEX_PE_CONFIG` (`utils/index_valuation.py`) и, при необходимости, источник в `HOLDINGS_SOURCES` (`utils/index_holdings.py`) — обе таблицы будут использовать один и тот же список строк.
 
-**Adding or editing a position:** go to Manage → pick Portfolio 1 or 2 →
-edit the table directly (click a cell to change it, or scroll to the bottom
-row and start typing to add a new one, or click the trash icon on a row to
-delete it) → click **Save changes**.
+---
 
-**Setting rebalancing:** on the same Portfolio page, use the dropdown above
-the table.
+## 11. Если что-то сломалось
 
-**Adding/removing watchlist ETFs:** Manage → Watchlist ETFs → same
-edit-the-table pattern.
+Приложение построено на деградацию: сбой одного тикера или источника показывает предупреждение или «—» в конкретной ячейке, но не роняет страницу.
 
-**Uploading backtest history:** Manage → Backtest history upload →
-download the template, fill it in (one row per date per portfolio, an
-index value starting at 100), upload it back.
+- **Красное сообщение про Google Sheets** — почти всегда лимиты API Google (в чтении уже есть ретраи). Подождите минуту и обновите страницу; проверьте, что таблица доступна и сервисный аккаунт не потерял доступ.
+- **Данные «застряли» на вчерашнем дне** — вероятно, лагает бесплатный источник; после 17:30 по Пекину приложение само сбросит кэш и повторит попытку (до получаса). Если источник молчит дольше — см. следующий пункт.
+- **Ошибки про BaoStock / yfinance / Tencent / Eastmoney** — публичные неофициальные эндпоинты иногда меняют формат. Правка, как правило, локальная: цепочки источников и парсеры сосредоточены в `utils/data_fetch.py` (цены) и `utils/index_valuation.py` / `utils/index_holdings.py` (P/E и составы).
+- **Медиана «—» там, где раньше была цифра** — проверьте вкладку `wind_medians` (опечатка в key / пустое значение) и наличие соответствующего CSV в `data/`.
+- **Страница Repair не открывается** — убедитесь, что используете актуальную версию `utils/sheets_db.py` (страница опирается на его функции диагностики реестра).
 
-**Dividends:** Manage → Dividend log → click "Scan for new dividends now"
-whenever you want to check for newly-paid dividends on your held
-positions. You can also directly edit/correct any row and save.
+---
 
-**Coming back for changes:** this project came with a spec document
-that explicitly says to reuse it for future update requests - keep using
-that same document with whatever LLM or coding tool you're working with,
-describing what you'd like changed. For anything beyond "just push new
-files to GitHub" (which auto-redeploys within a minute or two), you'll get
-the same style of plain numbered steps as above.
+## 12. Допущения и ограничения
+
+- Правка весов без предварительной фиксации пересчитывает live-историю задним числом (см. раздел 2) — это осознанный дизайн.
+- Ребалансировка — по календарным годовщинам даты старта, без учёта торговых дней.
+- CSI 300 на графике и в таблице — ценовой доход (без дивидендов); серии портфелей и ETF — совокупный доход. Сравнение с бенчмарком это немного занижает.
+- P/E гонконгских строк — прокси через состав ETF-трекеров; медианы CNI/HK-строк — реконструкция (последний день воспроизводит официальное/живое значение с точностью ~1–2%).
+- Окно беты/волатильности фиксировано (с 01.01.2024) и расширится только со временем; просадка в таблице считается с 31.12.2023.
+- Внутридневных данных нет (сознательно: бесплатных и надёжных минутных источников для A-share мало, а дашборд — для ежедневного взгляда).
+- Приложение однопользовательское: главная страница открыта по ссылке (только просмотр), редактирование — за паролем.
