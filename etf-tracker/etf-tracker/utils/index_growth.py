@@ -2,18 +2,24 @@
 Consensus earnings-growth forecasts and PEG for the P/E table (extra columns).
 
 WHAT IS COMPUTED
-- g (the growth column) = expected CAGR of the AGGREGATE net profit of the
-  index over the two years after its last reported fiscal year, built
-  bottom-up from per-stock analyst consensus:
-      g = ( sum(NP_i, E[cy+2]) / sum(NP_i, A[cy]) ) ** 0.5 - 1
-  The one-year figure (E[cy+1]/A[cy]-1) is also computed and cached, but the
-  table shows the 2-year CAGR: in December the "+1 year" consensus is nearly
-  stale (the year is almost over), while the CAGR stays genuinely forward
-  looking, and it smooths the single-year trough/rebound noise.
-- PEG = P/E (TTM, the table's own column) / (g in percent), shown only when
-  0 < g <= PEG_GROWTH_MAX: for negative growth PEG is undefined, and above
-  ~100%/y the ratio is dominated by trough-base rebound effects and stops
-  being comparable across rows.
+- The table's growth column is YEAR-SPECIFIC: the expected growth of the
+  AGGREGATE net profit of the index in its SECOND consensus forecast year
+  (e.g. 2027 when the last actual year is 2025), built bottom-up from
+  per-stock analyst consensus:
+      g_y2 = sum(NP_i, E[cy+2]) / sum(NP_i, E[cy+1]) - 1
+  where both sums run over the stocks that have BOTH forecast years, so the
+  ratio always compares like with like. The first-year figure
+  (E[cy+1]/A[cy]-1) and the 2-year CAGR ((E[cy+2]/A[cy])**0.5-1) are also
+  computed and cached: the Manage page shows them for reference, the main
+  page shows only the second-year growth ("прибыль за 2027 год").
+- Calendar years are exact, not assumed: A-shares carry them in the
+  Eastmoney dataset (YEAR1..YEAR4), HK stocks get them from the fiscal-year
+  end month (FY ending Jul-Dec -> that calendar year, Jan-Jun -> the
+  previous one) with the modal actual year as the anchor.
+- PEG = P/E (TTM, the table's own column) / (g_y2 in percent), shown only
+  when 0 < g_y2 <= PEG_GROWTH_MAX: for negative growth PEG is undefined,
+  and above ~100%/y the ratio is dominated by trough-base rebound effects
+  and stops being comparable across rows.
 
 SOURCES (all free, all verified live)
 - A-share indices (csindex and cnindex rows + the CSI/CNI parts of the
@@ -54,7 +60,7 @@ not used - the bottom-up consensus above reproduces the same order of
 magnitude for CSI 300 (~10-12%/y vs Danjuan's implied ~13%) while covering
 every row.
 
-STATIC CACHE MODEL (v15)
+STATIC CACHE MODEL (v15; year keys since v17)
 Growth forecasts drift over weeks, but the live bottom-up computation takes
 minutes (the HK rows alone are one HTTP request per stock on ET Net), and it
 used to run inside the dashboard render on every cold start / cache expiry -
@@ -62,14 +68,18 @@ visitors waited several minutes for the table. Since v15 the growth values
 are STATIC and the dashboard never fetches them live:
 - get_growth_table() only READS. Wind overrides (wind_medians.growth_pct)
   beat the newest snapshot stored in the `pe_cache` tab under "<key>__growth"
-  (2-year CAGR), "<key>__growth1" (one-year) and "<key>__growthcov"
-  (coverage %); the newest stored date per key wins, whatever its age.
+  (2-year CAGR), "<key>__growth1" (first forecast year), "<key>__growthcov"
+  (coverage %) and - since v17 - "<key>__growth<YYYY>" (growth of that
+  calendar year, e.g. hk_div__growth2027); the newest stored date per key
+  wins, whatever its age. The table's growth column shows the NEWEST year
+  key found (2027 today); rows that only have the old v15 keys are
+  approximated from CAGR + first-year growth with an assumed year label.
 - compute_growth_live() is the slow live path (2-4 min). It is called ONLY
   from the "Пересчитать" button on the Manage page (which appends a fresh
   snapshot to pe_cache; append-only, same-day re-runs append again and the
   newest row wins) or offline from a script.
 - The dashboard PEG therefore combines the DAILY P/E (updated as before)
-  with the STATIC cached growth - exactly the requested behaviour.
+  with the STATIC cached year growth - exactly the requested behaviour.
 """
 from __future__ import annotations
 
@@ -168,6 +178,8 @@ def _respredict_all() -> pd.DataFrame:
     df = pd.DataFrame(rows).drop_duplicates(subset=["SECURITY_CODE"], keep="first")
     df["code"] = df["SECURITY_CODE"].astype(str).map(_norm_a_code)
     for c in ("EPS1", "EPS2", "EPS3", "EPS4"):
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    for c in ("YEAR1", "YEAR2", "YEAR3"):
         df[c] = pd.to_numeric(df[c], errors="coerce")
     return df
 
@@ -278,32 +290,54 @@ def _cnindex_members(code: str) -> pd.DataFrame:
 # A-share aggregation: NP_i = EPS_i x shares_i, growth of the aggregate
 # --------------------------------------------------------------------------- #
 def _a_share_growth(members: pd.DataFrame, cons: pd.DataFrame,
-                    shares: dict[str, float]) -> tuple[Optional[float],
-                                                       Optional[float],
-                                                       float]:
-    """(g1, g2_cagr, coverage_pct) for an A-share index.
-    members: DataFrame[code, weight]; cons: the consensus frame;
-    shares: {code: shares} for covered codes."""
+                    shares: dict[str, float]) -> dict:
+    """{'g1': growth in y1 (E[cy+1]/A[cy]-1), 'g2y': growth in y2
+    (E[cy+2]/E[cy+1]-1, both sums over the SAME stocks), 'cagr': 2-year
+    CAGR, 'cov': coverage %, 'y1'/'y2': exact calendar years of the two
+    forecast years (modal YEAR2/YEAR3 of the covered stocks)} for an
+    A-share index. Growth values are FRACTIONS. members: DataFrame[code,
+    weight]; cons: the consensus frame; shares: {code: shares}."""
+    empty = {"g1": None, "g2y": None, "cagr": None, "cov": 0.0,
+             "y1": None, "y2": None}
     if members.empty or cons.empty:
-        return None, None, 0.0
-    m = members.merge(cons[["code", "EPS1", "EPS2", "EPS3"]],
+        return empty
+    m = members.merge(cons[["code", "EPS1", "EPS2", "EPS3",
+                            "YEAR2", "YEAR3"]],
                       on="code", how="left")
     m["shares"] = m["code"].map(shares)
     tot_w = float(m["weight"].sum())
     cov = m.dropna(subset=["EPS1", "EPS2", "shares"])
     if cov.empty or tot_w <= 0:
-        return None, None, 0.0
+        return empty
     cov = cov.copy()
     base = float((cov["EPS1"] * cov["shares"]).sum())
     e1 = float((cov["EPS2"] * cov["shares"]).sum())
     cov2 = cov.dropna(subset=["EPS3"])
     e2 = float((cov2["EPS3"] * cov2["shares"]).sum()) if not cov2.empty else None
+    # exact calendar years: modal among the covered stocks (the dataset is
+    # uniform, but one laggard reporter must not shift the whole row)
+    y1 = y2 = None
+    if not cov["YEAR2"].dropna().empty:
+        y1 = int(pd.Series(cov["YEAR2"].dropna()).mode().iloc[0])
+    if not cov2.empty and not cov2["YEAR3"].dropna().empty:
+        y2 = int(pd.Series(cov2["YEAR3"].dropna()).mode().iloc[0])
+    if y2 is None and y1 is not None:
+        y2 = y1 + 1
     cov_pct = float(cov["weight"].sum()) / tot_w * 100.0
+    out = dict(empty)
+    out["cov"] = cov_pct
+    out["y1"], out["y2"] = y1, y2
     if base <= 0 or e1 <= 0:
-        return None, None, cov_pct
-    g1 = e1 / base - 1.0
-    g2 = (e2 / base) ** 0.5 - 1.0 if (e2 and e2 > 0) else None
-    return g1, g2, cov_pct
+        return out
+    out["g1"] = e1 / base - 1.0
+    # second-year growth: like-for-like sums over stocks with BOTH years
+    if not cov2.empty:
+        e1b = float((cov2["EPS2"] * cov2["shares"]).sum())
+        if e2 is not None and e2 > 0 and e1b > 0:
+            out["g2y"] = e2 / e1b - 1.0
+    if e2 is not None and e2 > 0:
+        out["cagr"] = (e2 / base) ** 0.5 - 1.0
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -382,10 +416,13 @@ def _etnet_forecast(code5: str) -> Optional[dict]:
     return out
 
 
-def _hk_growth(etf: str) -> tuple[Optional[float], Optional[float], float]:
-    """(g1, g2_cagr, coverage_pct) for a HK row, built from the tracker
+def _hk_growth(etf: str) -> dict:
+    """Same shape as _a_share_growth for a HK row, built from the tracker
     ETF's full holdings: ET Net consensus per stock (profits -> HKD,
-    calendar-aligned) + gtimg TTM earnings for the coverage measure."""
+    calendar-aligned) + gtimg TTM earnings for the coverage measure.
+    g2y = E[base_cy+2]/E[base_cy+1]-1 over the stocks that have BOTH years."""
+    empty = {"g1": None, "g2y": None, "cagr": None, "cov": 0.0,
+             "y1": None, "y2": None}
     codes: list[str] = []
     try:
         codes = _hk_etf_constituents(etf) or []
@@ -393,7 +430,7 @@ def _hk_growth(etf: str) -> tuple[Optional[float], Optional[float], float]:
         codes = []
     codes = codes[:ETNET_MAX_STOCKS]
     if not codes:
-        return None, None, 0.0
+        return empty
 
     # TTM earnings per stock (HKD) for the coverage measure
     quotes = _gtimg_quotes(["hk" + c for c in codes], PE_TTM_FIELD_HK)
@@ -409,6 +446,7 @@ def _hk_growth(etf: str) -> tuple[Optional[float], Optional[float], float]:
     fc_sums: dict[int, float] = {}
     cov_earn = 0.0
     cy_acts: list[int] = []
+    recs: list[tuple[float, dict[int, float]]] = []   # (np_act_hkd, fc_hkd)
     for c in codes:
         d = _etnet_forecast(c)
         time.sleep(ETNET_PAUSE)
@@ -418,22 +456,30 @@ def _hk_growth(etf: str) -> tuple[Optional[float], Optional[float], float]:
         base += d["np_act"] * fx
         cov_earn += earn.get(c, 0.0)
         cy_acts.append(d["cy_act"])
-        for cy, np_ in d["fc"].items():
-            fc_sums[cy] = fc_sums.get(cy, 0.0) + np_ * fx
+        fc_hkd = {cy: np_ * fx for cy, np_ in d["fc"].items()}
+        recs.append((d["np_act"] * fx, fc_hkd))
+        for cy, np_ in fc_hkd.items():
+            fc_sums[cy] = fc_sums.get(cy, 0.0) + np_
 
     if base <= 0 or not fc_sums or not cy_acts:
-        return None, None, 0.0
+        return empty
     # anchor year: the most common actual calendar year among the covered
     # stocks (a laggard reporter must not shift the whole aggregate)
-    base_cy = pd.Series(cy_acts).mode().iloc[0]
-    g1 = (fc_sums[base_cy + 1] / base - 1.0) if fc_sums.get(base_cy + 1) else None
-    g2 = None
-    if fc_sums.get(base_cy + 2):
-        ratio = fc_sums[base_cy + 2] / base
-        if ratio > 0:
-            g2 = ratio ** 0.5 - 1.0
-    cov_pct = (cov_earn / tot_earn * 100.0) if tot_earn > 0 else 0.0
-    return g1, g2, cov_pct
+    base_cy = int(pd.Series(cy_acts).mode().iloc[0])
+    y1, y2 = base_cy + 1, base_cy + 2
+    out = dict(empty)
+    out["y1"], out["y2"] = y1, y2
+    out["cov"] = (cov_earn / tot_earn * 100.0) if tot_earn > 0 else 0.0
+    if fc_sums.get(y1):
+        out["g1"] = fc_sums[y1] / base - 1.0
+    if fc_sums.get(y2) and fc_sums[y2] > 0:
+        out["cagr"] = (fc_sums[y2] / base) ** 0.5 - 1.0
+    # like-for-like second-year growth over stocks with BOTH forecast years
+    e1b = sum(fc[y1] for _, fc in recs if y1 in fc and y2 in fc)
+    e2b = sum(fc[y2] for _, fc in recs if y1 in fc and y2 in fc)
+    if e1b > 0 and e2b > 0:
+        out["g2y"] = e2b / e1b - 1.0
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -476,17 +522,23 @@ def _wind_growth_overrides() -> dict[str, dict]:
 # Composite row: forward-P/E blend of its three parts
 # --------------------------------------------------------------------------- #
 def _composite_growth(cons: pd.DataFrame,
-                      shares: dict[str, float]
-                      ) -> tuple[Optional[float], Optional[float], float]:
-    """g of the composite via its parts: two-year forward P/E per part
-    (PE_TTM / (1+g2)^2), blended with the same weights/formula as its P/E,
-    then g_blend = sqrt(PE_TTM_blend / PE_fwd_blend) - 1."""
+                      shares: dict[str, float]) -> dict:
+    """Year-specific growth of the composite via its parts: per part the
+    ONE-year and TWO-year forward P/E (PE_TTM/(1+g1) and
+    PE_TTM/((1+g1)*(1+g2y))), each blended harmonically with the same
+    weights/formula as its P/E, then the blended year growths implied by
+    the blends: g1 = PE_blend/PE_fwd1_blend-1,
+    g2y = PE_fwd1_blend/PE_fwd2_blend-1, cagr = sqrt(PE_blend/PE_fwd2_blend)-1.
+    A part without a 2-year consensus degrades the composite to '-'."""
+    empty = {"g1": None, "g2y": None, "cagr": None, "cov": 0.0,
+             "y1": None, "y2": None}
     weights = _new_energy_weights() or [1.0 / 3.0] * len(NEW_ENERGY_PARTS)
     pe_blend = _composite_new_energy_pe()
     if not pe_blend or pe_blend <= 0:
-        return None, None, 0.0
-    inv_sum = 0.0
-    covs = []
+        return empty
+    inv1 = inv2 = 0.0
+    covs: list[float] = []
+    years: list[int] = []
     for part, w in zip(NEW_ENERGY_PARTS, weights):
         pe = None
         try:
@@ -497,37 +549,57 @@ def _composite_growth(cons: pd.DataFrame,
         except Exception:
             pe = None
         if not pe or pe <= 0:
-            return None, None, 0.0
+            return empty
         members = (_csindex_members(part["code"]) if part["source"] == "csindex"
                    else _cnindex_members(part["code"]))
-        g1, g2, cov = _a_share_growth(members, cons, shares)
-        covs.append(cov)
-        # the table shows the 2-year CAGR, so build a TWO-year forward P/E:
-        # (1+g2)^2 = E[t+2]/E[t]; without a 2-year consensus the composite
-        # stays "-" rather than mixing spans
-        if g2 is None or g2 <= -1:
-            return None, None, min(covs) if covs else 0.0
-        pe_fwd2y = pe / (1.0 + g2) ** 2
+        d = _a_share_growth(members, cons, shares)
+        covs.append(d["cov"])
+        for y in (d["y1"], d["y2"]):
+            if y is not None:
+                years.append(int(y))
+        g1, g2y = d["g1"], d["g2y"]
+        # two-year forward P/E: (1+g1)*(1+g2y) = E[y2]/E[actual]; without a
+        # 2-year consensus the composite stays "-" rather than mixing spans
+        if g2y is None or g2y <= -1 or g1 is None or g1 <= -1:
+            if d["cagr"] is not None and d["cagr"] > -1:
+                pe_fwd2y = pe / (1.0 + d["cagr"]) ** 2
+            else:
+                return empty
+        else:
+            pe_fwd2y = pe / (1.0 + g1) / (1.0 + g2y)
         if pe_fwd2y <= 0:
-            return None, None, min(covs) if covs else 0.0
-        inv_sum += w / pe_fwd2y
-    if inv_sum <= 0:
-        return None, None, min(covs) if covs else 0.0
-    pe_fwd_blend = 1.0 / inv_sum
-    # blend spans two years as well -> CAGR = sqrt of the cumulative change
-    g_blend = (pe_blend / pe_fwd_blend) ** 0.5 - 1.0
-    return g_blend, g_blend, (min(covs) if covs else 0.0)
+            return empty
+        inv2 += w / pe_fwd2y
+        if g1 is not None and g1 > -1:
+            inv1 += w / (pe / (1.0 + g1))
+    out = dict(empty)
+    out["cov"] = min(covs) if covs else 0.0
+    if years:
+        ys = sorted(set(years))
+        out["y1"], out["y2"] = ys[0], ys[-1]
+    if inv2 <= 0:
+        return out
+    pe_fwd2_blend = 1.0 / inv2
+    out["cagr"] = (pe_blend / pe_fwd2_blend) ** 0.5 - 1.0
+    if inv1 > 0:
+        pe_fwd1_blend = 1.0 / inv1
+        out["g1"] = pe_blend / pe_fwd1_blend - 1.0
+        out["g2y"] = pe_fwd1_blend / pe_fwd2_blend - 1.0
+    return out
 
 
 # --------------------------------------------------------------------------- #
 # pe_cache snapshot (append-only; the newest row per key wins)
 # --------------------------------------------------------------------------- #
 def _read_growth_cache(cache_df: pd.DataFrame) -> dict[str, dict]:
-    """{'<key>': {'cagr': x, 'g1': y, 'cov': z, 'date': 'YYYY-MM-DD'}} - the
-    NEWEST stored snapshot for every growth key, whatever its date (growth
-    values are static between refreshes). When the same (date, key) appears
-    more than once (a same-day re-run) the last sheet row wins."""
+    """{'<key>': {'cagr': x, 'g1': y, 'cov': z, 'date': 'YYYY-MM-DD',
+    'by_year': {2026: g1_pct, 2027: g2y_pct}}} - the NEWEST stored snapshot
+    for every growth key, whatever its date (growth values are static
+    between refreshes). '<key>__growth2027' rows land in by_year. When the
+    same (date, key) appears more than once (a same-day re-run) the last
+    sheet row wins."""
     out: dict[str, dict] = {}
+    year_re = re.compile(r"^(.+?)__growth(\d{4})$")
     try:
         if cache_df.empty or "date" not in cache_df.columns:
             return out
@@ -544,6 +616,14 @@ def _read_growth_cache(cache_df: pd.DataFrame) -> dict[str, dict]:
             except (ValueError, TypeError, KeyError):
                 continue
             d = str(r["_d"])
+            # year keys first: "<key>__growth2027" -> by_year[2027]
+            my = year_re.match(k)
+            if my:
+                e = out.setdefault(my.group(1), {})
+                e.setdefault("by_year", {})[int(my.group(2))] = v
+                if d >= e.get("_d", ""):
+                    e["_d"] = d
+                continue
             for suffix, field in ((GROWTH_SUFFIX, "cagr"),
                                   (GROWTH1_SUFFIX, "g1"),
                                   (GROWTH_COV_SUFFIX, "cov")):
@@ -567,7 +647,9 @@ def _append_growth_snapshot(target_date: str,
     """Append growth values to `pe_cache` (append-only). Without force a
     (date, key) pair is written only once; with force=True (the Manage
     re-run) rows are appended again and _read_growth_cache's last-row-wins
-    makes the newest values win."""
+    makes the newest values win. Writes the classic keys (__growth,
+    __growth1, __growthcov) AND the year keys (<key>__growth2026 /
+    <key>__growth2027) so both the old and the new readers work."""
     try:
         cached = sheets_db.read_df("pe_cache")
         existing: set = set()
@@ -577,9 +659,16 @@ def _append_growth_snapshot(target_date: str,
         rows = []
         for cfg in INDEX_PE_CONFIG:
             d = rows_by_key.get(cfg["key"]) or {}
-            for suffix, field in ((GROWTH_SUFFIX, "cagr"),
-                                  (GROWTH1_SUFFIX, "g1"),
-                                  (GROWTH_COV_SUFFIX, "cov")):
+            wanted = [(GROWTH_SUFFIX, "cagr"),
+                      (GROWTH1_SUFFIX, "g1"),
+                      (GROWTH_COV_SUFFIX, "cov")]
+            # year keys: <key>__growth<y1> = first-year growth,
+            # <key>__growth<y2> = second-year (the table column) growth
+            if d.get("y1") and d.get("g1") is not None:
+                wanted.append((f"__growth{int(d['y1'])}", "g1"))
+            if d.get("y2") and d.get("g2y") is not None:
+                wanted.append((f"__growth{int(d['y2'])}", "g2y"))
+            for suffix, field in wanted:
                 v = d.get(field)
                 if v is None:
                     continue
@@ -600,27 +689,47 @@ def _append_growth_snapshot(target_date: str,
 # never the dashboard render
 # --------------------------------------------------------------------------- #
 def compute_growth_live() -> dict[str, dict]:
-    """{key: {'cagr': pct, 'g1': pct, 'cov': pct}} - the LIVE bottom-up
-    consensus for every row of the P/E table (percent, coverage-gated: rows
-    below GROWTH_MIN_COVERAGE come back as None/None/cov). One pass over
-    Eastmoney's consensus pages, the official constituent lists, gtimg
-    shares and one ET Net request per HK stock. Refresh it via the Manage
-    page button or an offline script; the dashboard only reads snapshots."""
+    """{key: {'cagr': pct, 'g1': pct, 'g2y': pct, 'cov': pct,
+    'y1': year, 'y2': year}} - the LIVE bottom-up consensus for every row of
+    the P/E table (growth in PERCENT, years are exact calendar years;
+    coverage-gated: rows below GROWTH_MIN_COVERAGE come back with the growth
+    fields None). One pass over Eastmoney's consensus pages, the official
+    constituent lists, gtimg shares and one ET Net request per HK stock.
+    Refresh it via the Manage page button or an offline script; the
+    dashboard only reads snapshots."""
     # --- shared A-share inputs (one pass for all rows) ---
     cons = _respredict_all()
+    if cons.empty:
+        # one big request; a transient failure must not blank every A-share
+        # row (and stay cached for hours) - pause and retry once
+        time.sleep(20)
+        try:
+            _respredict_all.clear()
+        except Exception:
+            pass
+        cons = _respredict_all()
     shares: dict[str, float] = {}
     if not cons.empty:
         a_share_codes: list[str] = []
         for cfg in INDEX_PE_CONFIG:
-            if cfg.get("source") == "csindex":
-                a_share_codes += _csindex_members(cfg["code"])["code"].tolist()
-            elif cfg.get("source") == "cnindex":
-                a_share_codes += _cnindex_members(cfg["code"])["code"].tolist()
+            src = cfg.get("source")
+            if src not in ("csindex", "cnindex"):
+                continue
+            try:
+                mm = (_csindex_members(cfg["code"]) if src == "csindex"
+                      else _cnindex_members(cfg["code"]))
+                if not mm.empty:
+                    a_share_codes += mm["code"].tolist()
+            except Exception:
+                pass  # a failed member list must not kill the whole run
         for part in NEW_ENERGY_PARTS:
-            if part["source"] == "csindex":
-                a_share_codes += _csindex_members(part["code"])["code"].tolist()
-            elif part["source"] == "cnindex":
-                a_share_codes += _cnindex_members(part["code"])["code"].tolist()
+            try:
+                mm = (_csindex_members(part["code"]) if part["source"] == "csindex"
+                      else _cnindex_members(part["code"]))
+                if not mm.empty:
+                    a_share_codes += mm["code"].tolist()
+            except Exception:
+                pass
         covered = [c for c in set(a_share_codes)
                    if c in set(cons["code"])]
         try:
@@ -631,36 +740,76 @@ def compute_growth_live() -> dict[str, dict]:
     rows_by_key: dict[str, dict] = {}
     for cfg in INDEX_PE_CONFIG:
         key = cfg["key"]
-        g1 = g2 = None
-        cov = 0.0
+        d: dict = {"g1": None, "g2y": None, "cagr": None, "cov": 0.0,
+                   "y1": None, "y2": None}
         try:
             src = cfg.get("source")
             if src in ("csindex", "cnindex"):
                 members = (_csindex_members(cfg["code"]) if src == "csindex"
                            else _cnindex_members(cfg["code"]))
-                g1, g2, cov = _a_share_growth(members, cons, shares)
+                d = _a_share_growth(members, cons, shares)
             elif src in ("hk_etf", "danjuan"):
                 etf = cfg.get("etf") or cfg.get("etf_fallback")
                 if etf:
-                    g1, g2, cov = _hk_growth(etf)
+                    d = _hk_growth(etf)
             elif src == "composite":
-                g1, g2, cov = _composite_growth(cons, shares)
+                d = _composite_growth(cons, shares)
         except Exception:
-            g1 = g2 = None
-            cov = 0.0
+            d = {"g1": None, "g2y": None, "cagr": None, "cov": 0.0,
+                 "y1": None, "y2": None}
         # sources return fractions; the table/cache/PEG work in percent
-        if g1 is not None:
-            g1 = g1 * 100.0
-        if g2 is not None:
-            g2 = g2 * 100.0
-        rows_by_key[key] = {"cagr": g2, "g1": g1, "cov": cov}
+        for f in ("g1", "g2y", "cagr"):
+            if d.get(f) is not None:
+                d[f] = d[f] * 100.0
+        rows_by_key[key] = d
+
+    # --- one retry for index rows that came back empty: a transient member
+    # list / consensus fetch must not blank the row until the next re-run ---
+    for cfg in INDEX_PE_CONFIG:
+        d = rows_by_key.get(cfg["key"]) or {}
+        if (d.get("cov") or 0.0) >= GROWTH_MIN_COVERAGE:
+            continue
+        if cfg.get("source") not in ("csindex", "cnindex") or cons.empty:
+            continue
+        try:
+            _csindex_members.clear()
+            _cnindex_members.clear()
+        except Exception:
+            pass
+        try:
+            members = (_csindex_members(cfg["code"])
+                       if cfg["source"] == "csindex"
+                       else _cnindex_members(cfg["code"]))
+            if members.empty:
+                continue
+            # shares for this row's codes may have been lost to a transient
+            # gtimg failure in the main pass - refetch them
+            row_shares = shares
+            try:
+                covered = [c for c in set(members["code"])
+                           if c in set(cons["code"])]
+                fresh = _gtimg_shares(covered)
+                if fresh:
+                    row_shares = {**shares, **fresh}
+            except Exception:
+                pass
+            d2 = _a_share_growth(members, cons, row_shares)
+            if (d2.get("cov") or 0.0) > (d.get("cov") or 0.0):
+                for f in ("g1", "g2y", "cagr"):
+                    if d2.get(f) is not None:
+                        d2[f] = d2[f] * 100.0
+                rows_by_key[cfg["key"]] = d2
+        except Exception:
+            pass
 
     # --- coverage gate: below GROWTH_MIN_COVERAGE the row shows '-' ---
     for cfg in INDEX_PE_CONFIG:
         d = rows_by_key.get(cfg["key"]) or {}
         cov = d.get("cov") or 0.0
         if cov < GROWTH_MIN_COVERAGE:
-            rows_by_key[cfg["key"]] = {"cagr": None, "g1": None, "cov": cov}
+            rows_by_key[cfg["key"]] = {"cagr": None, "g1": None,
+                                       "g2y": None, "cov": cov,
+                                       "y1": None, "y2": None}
     return rows_by_key
 
 
@@ -682,19 +831,29 @@ def refresh_growth_from_sources() -> dict[str, dict]:
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_growth_table() -> pd.DataFrame:
     """
-    DataFrame[index_key, label, growth_cagr, growth_1y, coverage,
-    growth_date, source] - the STATIC consensus growth the P/E table uses.
-    growth_cagr is the 2-year CAGR in PERCENT (11.8 = +11.8%/y), growth_1y
-    the one-year figure, coverage the % of index weight (A-share rows) or
-    of holdings' TTM earnings (HK rows) the consensus covers, growth_date
-    the snapshot / Wind date, source 'wind' or 'cache' (None when the row
-    has no value at all -> the UI shows '-').
+    DataFrame[index_key, label, growth, growth_year, growth_prev,
+    growth_prev_year, cagr_2y, coverage, growth_date, source] - the STATIC
+    consensus growth the P/E table uses.
 
-    Wind overrides (growth_pct of wind_medians) beat the cache; the cache
-    is the newest '<key>__growth' snapshot in pe_cache, whatever its date.
-    This function NEVER runs the live computation - that is
-    compute_growth_live() via the Manage page - so the dashboard table is
-    instant even on a cold start.
+    growth is the YEAR-SPECIFIC forecast in PERCENT (+12.0 = the aggregate
+    net profit of the index is expected to grow 12% in growth_year, e.g.
+    2027 vs 2026), growth_prev the same for the previous forecast year
+    (2026 vs the last actual year). cagr_2y is the classic 2-year CAGR,
+    kept for the Manage reference table. coverage is the % of index weight
+    (A-share rows) or of holdings' TTM earnings (HK rows) the consensus
+    covers; growth_date the snapshot / Wind date; source 'wind' or 'cache'
+    (None when the row has no value at all -> the UI shows '-').
+
+    Priority per row: (1) Wind override (growth_pct of wind_medians) - it
+    replaces the year value entirely (growth_year stays None, the header
+    year comes from the other rows); (2) the newest '<key>__growth<YYYY>'
+    keys in pe_cache - the NEWEST year is the displayed one; (3) rows that
+    only have the old v15 keys (__growth CAGR + __growth1) are approximated
+    as (1+cagr)^2/(1+g1)-1 with an assumed year label (exact for the
+    A-share rows, where all three sums cover the same stocks). This
+    function NEVER runs the live computation - that is compute_growth_live()
+    via the Manage page - so the dashboard table is instant even on a cold
+    start.
     """
     cache_df = _read_pe_cache_cached()
     try:
@@ -702,6 +861,11 @@ def get_growth_table() -> pd.DataFrame:
     except Exception:
         cached = {}
     wind = _wind_growth_overrides()
+    # assumed second-forecast-year label for rows with only the old keys:
+    # after the April reporting season the last actual year is the previous
+    # calendar year, so the second forecast year is current+1
+    now = datetime.now(BEIJING_TZ)
+    assumed_y2 = now.year + 1 if now.month >= 5 else now.year
 
     rows = []
     for cfg in INDEX_PE_CONFIG:
@@ -713,24 +877,47 @@ def get_growth_table() -> pd.DataFrame:
             w = wind[code]
         if w is None and etf and etf in wind:
             w = wind[etf]
-        if w is not None:
-            rows.append({"index_key": key, "label": cfg["label"],
-                         "growth_cagr": w["pct"], "growth_1y": w["pct"],
-                         "coverage": 100.0, "growth_date": w.get("date"),
-                         "source": "wind"})
-            continue
         d = cached.get(key) or {}
-        cagr = d.get("cagr")
-        if cagr is None:
-            # rare: no 2-year consensus available -> show the 1-year figure
-            cagr = d.get("g1")
-        rows.append({"index_key": key, "label": cfg["label"],
-                     "growth_cagr": cagr, "growth_1y": d.get("g1"),
-                     "coverage": d.get("cov"), "growth_date": d.get("date"),
-                     "source": "cache" if cagr is not None else None})
-    return pd.DataFrame(rows, columns=["index_key", "label", "growth_cagr",
-                                       "growth_1y", "coverage",
-                                       "growth_date", "source"])
+        base_row = {"index_key": key, "label": cfg["label"],
+                    "growth": None, "growth_year": None,
+                    "growth_prev": None, "growth_prev_year": None,
+                    "cagr_2y": d.get("cagr"),
+                    "coverage": d.get("cov"), "growth_date": d.get("date"),
+                    "source": None}
+        if w is not None:
+            base_row.update({"growth": w["pct"], "coverage": 100.0,
+                             "growth_date": w.get("date"), "source": "wind"})
+            rows.append(base_row)
+            continue
+        by_year = d.get("by_year") or {}
+        if by_year:
+            years = sorted(by_year)
+            y2 = years[-1]
+            base_row["growth"] = by_year[y2]
+            base_row["growth_year"] = y2
+            if len(years) >= 2:
+                y1 = years[-2]
+                base_row["growth_prev"] = by_year[y1]
+                base_row["growth_prev_year"] = y1
+            base_row["source"] = "cache"
+        elif d.get("g1") is not None:
+            # old v15 snapshot: derive the second-year growth
+            g1 = d["g1"]
+            base_row["growth_prev"] = g1
+            base_row["growth_prev_year"] = assumed_y2 - 1
+            if d.get("cagr") is not None:
+                c = d["cagr"]
+                base_row["growth"] = ((1.0 + c / 100.0) ** 2
+                                      / (1.0 + g1 / 100.0) - 1.0) * 100.0
+                base_row["growth_year"] = assumed_y2
+            else:
+                base_row["growth"] = g1
+                base_row["growth_year"] = assumed_y2 - 1
+            base_row["source"] = "cache"
+        rows.append(base_row)
+    return pd.DataFrame(rows, columns=[
+        "index_key", "label", "growth", "growth_year", "growth_prev",
+        "growth_prev_year", "cagr_2y", "coverage", "growth_date", "source"])
 
 
 def peg_from(pe: Optional[float], growth_pct: Optional[float]) -> Optional[float]:
