@@ -511,11 +511,12 @@ elif section == "Прогнозы роста прибыли (PEG)":
     st.caption(
         "Прогнозный рост прибыли — **статичное значение** в кэше (`pe_cache`): "
         "он меняется медленно, а живой расчёт занимает минуты. На главной "
-        "странице показан рост суммарной чистой прибыли за конкретный год "
-        "(сейчас — ближайший полный прогнозный год), PEG = свежий дневной "
-        "P/E / этот рост. Мультипликаторы (P/E, бета, волатильность) "
-        "обновляются каждый день как обычно. Обновить прогноз можно кнопкой "
-        "ниже (открытые источники) или вручную из Wind — см. инструкцию."
+        "странице — столбцы роста суммарной чистой прибыли за каждый "
+        "прогнозный год (сейчас 2026, 2027 и 2028), а PEG = свежий дневной "
+        "P/E / среднегодовой рост за два дальних года (CAGR 2027–2028). "
+        "Мультипликаторы (P/E, бета, волатильность) обновляются каждый день "
+        "как обычно. Обновить прогноз можно кнопкой ниже (открытые источники) "
+        "или вручную из Wind — см. инструкцию."
     )
 
     try:
@@ -523,32 +524,40 @@ elif section == "Прогнозы роста прибыли (PEG)":
     except Exception:
         gdf = pd.DataFrame()
 
-    disp_years = [int(y) for y in gdf["growth_year"].dropna().tolist()] \
-        if not gdf.empty else []
-    disp_year = max(disp_years) if disp_years else None
-    prev_year = (max(int(y) for y in gdf["growth_prev_year"].dropna().tolist())
-                 if not gdf.empty and not gdf["growth_prev_year"].dropna().empty
-                 else (disp_year - 1 if disp_year else None))
+    def _maxy(col: str):
+        s = gdf[col].dropna() if not gdf.empty else pd.Series(dtype=float)
+        return int(s.max()) if not s.empty else None
+
+    prev_year = _maxy("growth_prev_year")
+    disp_year = _maxy("growth_year")
+    next_year = _maxy("growth_next_year")
 
     if gdf.empty:
         st.info("Кэш прогнозов пуст: нажмите «Пересчитать», чтобы заполнить его в первый раз.")
     else:
-        show = gdf.copy()
+        show_cols = ["index_key", "label", "growth_prev", "growth",
+                     "growth_next", "peg_growth", "peg_basis", "cagr_2y",
+                     "coverage", "growth_date", "source"]
+        show = gdf[show_cols].copy()
         show["source"] = show["source"].map(
             {"wind": "Wind", "cache": "кэш"}).fillna("—")
-        show = show.rename(columns={
+        rename_map = {
             "index_key": "Ключ (для Wind)",
             "label": "Ряд",
-            "growth": (f"Рост {disp_year}, %" if disp_year
-                       else "Рост, % (текущий год)"),
-            "growth_year": "Год",
             "growth_prev": (f"Рост {prev_year}, %" if prev_year
-                            else "Рост за предыдущий год, %"),
+                            else "Рост за первый год, %"),
+            "growth": (f"Рост {disp_year}, %" if disp_year
+                       else "Рост за второй год, %"),
+            "growth_next": (f"Рост {next_year}, %" if next_year
+                            else "Рост за третий год, %"),
+            "peg_growth": "База PEG, %",
+            "peg_basis": "Основа PEG",
             "cagr_2y": "CAGR 2 года, %",
             "coverage": "Покрытие, %",
             "growth_date": "Дата расчёта",
             "source": "Источник",
-        })
+        }
+        show = show.rename(columns=rename_map)
         st.dataframe(show, use_container_width=True, hide_index=True)
         dates = [str(d) for d in gdf["growth_date"].dropna().tolist()
                  if str(d).strip()]
@@ -561,6 +570,13 @@ elif section == "Прогнозы роста прибыли (PEG)":
                 f"≥ {int(index_growth.GROWTH_MIN_COVERAGE)}%). Введите для них "
                 "значение из Wind — см. инструкцию ниже."
             )
+        st.caption(
+            "«База PEG» — знаменатель PEG: CAGR двух дальних прогнозных лет "
+            + (f"({disp_year}–{next_year})" if disp_year and next_year
+               else "(при наличии дальнего года)")
+            + " либо рост за последний доступный год, если дальнего года нет; "
+            "значение из Wind подставляется сюда напрямую."
+        )
 
     st.divider()
     st.write("**Обновить прогнозы**")
@@ -582,9 +598,12 @@ elif section == "Прогнозы роста прибыли (PEG)":
             "1. Откройте Google-таблицу приложения, вкладку **wind_medians** "
             "(та же, где хранятся медианы P/E).\n"
             "2. В строке нужного ряда заполните столбец **growth_pct** — "
-            "прогнозный темп роста чистой прибыли из Wind, % "
-            + (f"за {disp_year} год " if disp_year else "")
-            + "(например `13,2`). Идентификатор в столбце **key** — любой из: "
+            "прогнозный темп роста чистой прибыли из Wind, %. Значение "
+            "подставляется в **базу PEG** (сейчас это CAGR за "
+            + (f"{disp_year}–{next_year} годы" if disp_year and next_year
+               else "два дальних прогнозных года")
+            + ", например `13,2`); столбцы роста по годам на главной "
+            "остаются из кэша. Идентификатор в столбце **key** — любой из: "
             "ключ ряда (`csi300`, `semi`, `ai`, `robot`, `sat`, `autos`, "
             "`hk_div`, `hk_tech`, `hk_bio`, `csi1000`, `new_energy`, `stable`, "
             "`value`), код индекса (`000300`, `980017`, …) или код ETF "
@@ -593,11 +612,12 @@ elif section == "Прогнозы роста прибыли (PEG)":
             "(например `2026-12-17`); она показывается в таблице и в подписи "
             "на главной странице.\n"
             "4. В Wind это индикаторы группы **万得一致预期** (Wind consensus) — "
-            "например, консенсусный рост чистой прибыли индекса "
-            + (f"за {disp_year} год " if disp_year else "")
-            + "или 2-летний CAGR. Для гонконгских строк берите консенсус по "
+            "например, консенсусный CAGR чистой прибыли индекса за "
+            + (f"{disp_year}–{next_year} годы" if disp_year and next_year
+               else "два дальних года")
+            + ". Для гонконгских строк берите консенсус по "
             "соответствующим индексам.\n"
-            "5. Значение из Wind перекрывает кэш полностью. На главной странице "
-            "оно появится в течение ~1 часа (кэш чтения приложения); PEG "
-            "пересчитается автоматически от дневного P/E."
+            "5. Значение из Wind перекрывает базу PEG полностью. На главной "
+            "странице оно появится в течение ~1 часа (кэш чтения "
+            "приложения); PEG пересчитается автоматически от дневного P/E."
         )
