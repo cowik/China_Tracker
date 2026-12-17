@@ -334,12 +334,18 @@ def render_dashboard(series_options: dict):
         with st.spinner("Fetching index valuations (once per day after market close)…"):
             pe_df = index_valuation.get_pe_table()
             risk_df = index_valuation.get_risk_table()
-        # consensus growth is fetched separately: a failure there must never
-        # hide the P/E table itself
+        # consensus growth is read from the static cache (Wind overrides +
+        # the newest pe_cache snapshot) - instant, no live requests: a failure
+        # there must never hide the P/E table itself
         try:
             growth_df = index_growth.get_growth_table()
         except Exception:
             growth_df = pd.DataFrame()
+        growth_dates: list[str] = []
+        if not growth_df.empty:
+            growth_dates = [str(d) for d in growth_df["growth_date"].dropna().tolist()
+                            if str(d).strip()]
+        growth_asof = f"расчёт от {max(growth_dates)}" if growth_dates else ""
         if not pe_df.empty:
             # median column as text: "45.12" or "—". Wind overrides show up
             # exactly like the official csindex medians - no markers.
@@ -404,10 +410,12 @@ def render_dashboard(series_options: dict):
                 "Прогноз роста прибыли — консенсус аналитиков (суммарная "
                 "чистая прибыль участников индекса: A-акции — сводный "
                 "прогноз Eastmoney, Гонконг — ET Net), показан 2-летний "
-                "CAGR от последнего отчётного года; PEG = P/E / этот рост, "
-                "не считается при росте ≤ 0 или > 100% в год. Ручные "
-                "значения из Wind можно вписать в столбец growth_pct вкладки "
-                "wind_medians — они перекрывают расчёт."
+                "CAGR от последнего отчётного года. Значение статичное"
+                + (f" ({growth_asof})" if growth_asof else "")
+                + " и обновляется вручную: кнопка «Пересчитать» на странице "
+                "Manage либо столбец growth_pct вкладки wind_medians (Wind "
+                "перекрывает всё). PEG = дневной P/E / этот рост, не считается "
+                "при росте ≤ 0 или > 100% в год."
             )
         else:
             st.info("Index valuation data is not available right now.")
