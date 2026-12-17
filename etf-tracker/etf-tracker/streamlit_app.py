@@ -342,32 +342,38 @@ def render_dashboard(series_options: dict):
         except Exception:
             growth_df = pd.DataFrame()
         growth_dates: list[str] = []
-        growth_year = None
         if not growth_df.empty:
             growth_dates = [str(d) for d in growth_df["growth_date"].dropna().tolist()
                             if str(d).strip()]
-            years = [int(y) for y in growth_df["growth_year"].dropna().tolist()]
-            if years:
-                growth_year = max(years)
         growth_asof = f"расчёт от {max(growth_dates)}" if growth_dates else ""
-        growth_header = (f"Рост прибыли {growth_year} (прогноз), %"
-                         if growth_year else "Прогноз роста прибыли, %")
+        # per-row {year: growth} maps + the PEG basis; the table gets ONE
+        # column per forecast year found in the cache (2026 / 2027 / 2028)
+        growth_by_key: dict[str, dict] = {}
+        if not growth_df.empty:
+            for _, r in growth_df.iterrows():
+                yv: dict[int, float] = {}
+                for vcol, ycol in (("growth_prev", "growth_prev_year"),
+                                   ("growth", "growth_year"),
+                                   ("growth_next", "growth_next_year")):
+                    y, v = r.get(ycol), r.get(vcol)
+                    if y is not None and not pd.isna(y) \
+                            and v is not None and not pd.isna(v):
+                        yv[int(y)] = float(v)
+                growth_by_key[str(r["index_key"])] = {
+                    "yv": yv, "peg_growth": r.get("peg_growth")}
+        growth_years = sorted({y for g in growth_by_key.values() for y in g["yv"]})
         if not pe_df.empty:
             # median column as text: "45.12" or "—". Wind overrides show up
             # exactly like the official csindex medians - no markers.
             med_col: list[str] = []
             beta_col: list[str] = []
             vol_col: list[str] = []
-            growth_col: list[str] = []
+            growth_cols: dict[int, list[str]] = {y: [] for y in growth_years}
             peg_col: list[str] = []
             risk_by_key = {}
-            growth_by_key = {}
             if not risk_df.empty:
                 risk_by_key = {str(r["index_key"]): r
                                for _, r in risk_df.iterrows()}
-            if not growth_df.empty:
-                growth_by_key = {str(r["index_key"]): r
-                                 for _, r in growth_df.iterrows()}
             for _, r in pe_df.iterrows():
                 med = r.get("pe_median")
                 if med is None or pd.isna(med):
@@ -383,28 +389,41 @@ def render_dashboard(series_options: dict):
                 vol_col.append(
                     "—" if vol is None or pd.isna(vol)
                     else f"{float(vol):.1f}%")
-                gk = growth_by_key.get(str(r["index_key"]))
-                g = gk.get("growth") if gk is not None else None
-                if g is None or pd.isna(g):
-                    growth_col.append("—")
-                else:
-                    growth_col.append(f"{float(g):+.1f}%")
+                gk = growth_by_key.get(str(r["index_key"])) or {}
+                yv = gk.get("yv") or {}
+                for y in growth_years:
+                    v = yv.get(y)
+                    growth_cols[y].append("—" if v is None else f"{v:+.1f}%")
                 pe_val = r.get("pe")
                 pe_val = None if pe_val is None or pd.isna(pe_val) else float(pe_val)
+                pg = gk.get("peg_growth")
                 peg = index_growth.peg_from(pe_val,
-                                            None if g is None or pd.isna(g)
-                                            else float(g))
+                                            None if pg is None or pd.isna(pg)
+                                            else float(pg))
                 peg_col.append("—" if peg is None else f"{float(peg):.2f}")
             display_df = pe_df.set_index("label")[["pe"]].copy()
             display_df.columns = ["P/E (TTM)"]
             display_df["Медиана P/E, 5 лет"] = med_col
             display_df["Бета (к CSI 300)"] = beta_col
             display_df["Волатильность, % год."] = vol_col
-            display_df[growth_header] = growth_col
+            for y in growth_years:
+                display_df[f"Рост прибыли {y}, %"] = growth_cols[y]
             display_df["PEG"] = peg_col
             display_df.index.name = None
             styled_pe = display_df.style.format({"P/E (TTM)": "{:.2f}"}, na_rep="—")
             st.table(styled_pe)
+            years_txt = ", ".join(str(y) for y in growth_years)
+            if len(growth_years) >= 2:
+                span = f"{growth_years[-2]}–{growth_years[-1]}"
+                peg_txt = (
+                    ". PEG = дневной P/E / среднегодовой темп роста прибыли "
+                    f"за два дальних прогнозных года (CAGR {span}: корень из "
+                    "(1+рост предпоследнего года)×(1+рост последнего года) − 1); "
+                    "если у строки нет прогноза на дальний год — по росту за "
+                    "ближайший из показанных"
+                )
+            else:
+                peg_txt = ". PEG = дневной P/E / прогнозный рост прибыли"
             st.caption(
                 "Это TTM P/E индекса на основе данных из публичных китайских "
                 "финансовых агрегаторов. Бета — к индексу CSI 300 (у самого "
@@ -415,12 +434,14 @@ def render_dashboard(series_options: dict):
                 "их ETF на A-share в юанях (с реинвестированием). "
                 "Прогноз роста прибыли — консенсус аналитиков (суммарная "
                 "чистая прибыль участников индекса: A-акции — сводный "
-                "прогноз Eastmoney, Гонконг — ET Net): ожидаемый рост "
-                + (f"за {growth_year} год к {growth_year - 1}-му" if growth_year
-                   else "прибыли на год вперёд")
-                + (f" ({growth_asof})" if growth_asof else "")
-                + ". PEG = дневной P/E / этот рост, не считается "
-                "при росте ≤ 0 или > 100% в год."
+                "прогноз Eastmoney, Гонконг — ET Net): ожидаемый рост за "
+                "каждый год к предыдущему"
+                + (f" ({years_txt})" if years_txt else "")
+                + (f", {growth_asof}" if growth_asof else "")
+                + peg_txt
+                + ". PEG не считается при росте ≤ 0 или > 100% в год; ручное "
+                "значение из Wind (вкладка wind_medians, столбец growth_pct) "
+                "перекрывает базу PEG."
             )
         else:
             st.info("Index valuation data is not available right now.")
