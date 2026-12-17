@@ -4,7 +4,7 @@ import plotly.graph_objects as go
 import pytz
 from datetime import date, datetime, timedelta
 
-from utils import sheets_db, data_fetch, returns, index_valuation, index_holdings
+from utils import sheets_db, data_fetch, returns, index_valuation, index_holdings, index_growth
 
 # ----- Page config with collapsed sidebar -----
 st.set_page_config(
@@ -329,63 +329,89 @@ def render_dashboard(series_options: dict):
         st.info("Not enough data yet to build the comparison table.")
 
     # ------------------------------------------------------- index valuation
-    st.subheader("Оценка и история")
-    # P/E and risk metrics are fetched in SEPARATE try-blocks on purpose:
-    # a failure in one must never hide the other (beta/vol columns then
-    # simply show "—" while the P/E table keeps rendering).
+    st.subheader("Index valuation — P/E (TTM)")
     try:
         with st.spinner("Fetching index valuations (once per day after market close)…"):
             pe_df = index_valuation.get_pe_table()
-    except Exception:
-        pe_df = pd.DataFrame()
-    try:
-        with st.spinner("Computing risk metrics…"):
             risk_df = index_valuation.get_risk_table()
+        # consensus growth is fetched separately: a failure there must never
+        # hide the P/E table itself
+        try:
+            growth_df = index_growth.get_growth_table()
+        except Exception:
+            growth_df = pd.DataFrame()
+        if not pe_df.empty:
+            # median column as text: "45.12" or "—". Wind overrides show up
+            # exactly like the official csindex medians - no markers.
+            med_col: list[str] = []
+            beta_col: list[str] = []
+            vol_col: list[str] = []
+            growth_col: list[str] = []
+            peg_col: list[str] = []
+            risk_by_key = {}
+            growth_by_key = {}
+            if not risk_df.empty:
+                risk_by_key = {str(r["index_key"]): r
+                               for _, r in risk_df.iterrows()}
+            if not growth_df.empty:
+                growth_by_key = {str(r["index_key"]): r
+                                 for _, r in growth_df.iterrows()}
+            for _, r in pe_df.iterrows():
+                med = r.get("pe_median")
+                if med is None or pd.isna(med):
+                    med_col.append("—")
+                else:
+                    med_col.append(f"{float(med):.2f}")
+                rk = risk_by_key.get(str(r["index_key"]))
+                beta = rk.get("beta") if rk is not None else None
+                vol = rk.get("vol_annual") if rk is not None else None
+                beta_col.append(
+                    "—" if beta is None or pd.isna(beta)
+                    else f"{float(beta):.2f}")
+                vol_col.append(
+                    "—" if vol is None or pd.isna(vol)
+                    else f"{float(vol):.1f}%")
+                gk = growth_by_key.get(str(r["index_key"]))
+                g = gk.get("growth_cagr") if gk is not None else None
+                if g is None or pd.isna(g):
+                    growth_col.append("—")
+                else:
+                    growth_col.append(f"{float(g):+.1f}%")
+                pe_val = r.get("pe")
+                pe_val = None if pe_val is None or pd.isna(pe_val) else float(pe_val)
+                peg = index_growth.peg_from(pe_val,
+                                            None if g is None or pd.isna(g)
+                                            else float(g))
+                peg_col.append("—" if peg is None else f"{float(peg):.2f}")
+            display_df = pe_df.set_index("label")[["pe"]].copy()
+            display_df.columns = ["P/E (TTM)"]
+            display_df["Медиана P/E, 5 лет"] = med_col
+            display_df["Бета (к CSI 300)"] = beta_col
+            display_df["Волатильность, % год."] = vol_col
+            display_df["Прогноз роста прибыли, % год"] = growth_col
+            display_df["PEG"] = peg_col
+            display_df.index.name = None
+            styled_pe = display_df.style.format({"P/E (TTM)": "{:.2f}"}, na_rep="—")
+            st.table(styled_pe)
+            st.caption(
+                "Это TTM P/E индекса на основе данных из публичных китайских "
+                "финансовых агрегаторов. Бета — к индексу CSI 300 (у самого "
+                "CSI 300 равна 1,00), волатильность — годовая по дневным "
+                "доходностям; окно — с начала 2024 года по последнюю дату. "
+                "Ряды: индексы — официальные закрытия (csindex.com.cn / "
+                "hq.cnindex.com.cn), строки Гонконга и «Новая энергетика» — "
+                "их ETF на A-share в юанях (с реинвестированием). "
+                "Прогноз роста прибыли — консенсус аналитиков (суммарная "
+                "чистая прибыль участников индекса: A-акции — сводный "
+                "прогноз Eastmoney, Гонконг — ET Net), показан 2-летний "
+                "CAGR от последнего отчётного года; PEG = P/E / этот рост, "
+                "не считается при росте ≤ 0 или > 100% в год. Ручные "
+                "значения из Wind можно вписать в столбец growth_pct вкладки "
+                "wind_medians — они перекрывают расчёт."
+            )
+        else:
+            st.info("Index valuation data is not available right now.")
     except Exception:
-        risk_df = pd.DataFrame()
-    if not pe_df.empty:
-        # median column as text: "45.12" or "—". Wind overrides show up
-        # exactly like the official csindex medians - no markers.
-        med_col: list[str] = []
-        beta_col: list[str] = []
-        vol_col: list[str] = []
-        risk_by_key = {}
-        if not risk_df.empty:
-            risk_by_key = {str(r["index_key"]): r
-                           for _, r in risk_df.iterrows()}
-        for _, r in pe_df.iterrows():
-            med = r.get("pe_median")
-            if med is None or pd.isna(med):
-                med_col.append("—")
-            else:
-                med_col.append(f"{float(med):.2f}")
-            rk = risk_by_key.get(str(r["index_key"]))
-            beta = rk.get("beta") if rk is not None else None
-            vol = rk.get("vol_annual") if rk is not None else None
-            beta_col.append(
-                "—" if beta is None or pd.isna(beta)
-                else f"{float(beta):.2f}")
-            vol_col.append(
-                "—" if vol is None or pd.isna(vol)
-                else f"{float(vol):.1f}%")
-        display_df = pe_df.set_index("label")[["pe"]].copy()
-        display_df.columns = ["P/E (TTM)"]
-        display_df["Медиана P/E, 5 лет"] = med_col
-        display_df["Бета (к CSI 300)"] = beta_col
-        display_df["Волатильность, % год."] = vol_col
-        display_df.index.name = None
-        styled_pe = display_df.style.format({"P/E (TTM)": "{:.2f}"}, na_rep="—")
-        st.table(styled_pe)
-        st.caption(
-            "Это TTM P/E индекса на основе данных из публичных китайских "
-            "финансовых агрегаторов. Бета — к индексу CSI 300 (у самого "
-            "CSI 300 равна 1,00), волатильность — годовая по дневным "
-            "доходностям; окно — с начала 2024 года по последнюю дату. "
-            "Ряды: индексы — официальные закрытия (csindex.com.cn / "
-            "hq.cnindex.com.cn), строки Гонконга и «Новая энергетика» — "
-            "их ETF на A-share в юанях (с реинвестированием)."
-        )
-    else:
         st.info("Index valuation data is not available right now.")
 
     # --------------------------------------------- top-10 constituents
