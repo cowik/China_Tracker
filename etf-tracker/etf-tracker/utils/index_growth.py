@@ -43,7 +43,10 @@ SOURCES (all free, all verified live)
 - Manual overrides: a `growth_pct` column in the existing `wind_medians`
   tab (row key 'semi' / 'new_energy', index code '980017' or ETF code
   '159545'; Russian decimal commas accepted) beats every automatic source.
-  Coverage does not apply to overrides.
+  Coverage does not apply to overrides. An optional `growth_date` column
+  (e.g. 2026-12-17) records when the Wind value was taken; it is shown on
+  the Manage page and in the dashboard caption. An override hides the
+  cached value for that row completely.
 
 Danjuan's published index PEG (danjuanfunds.com index valuation) was checked
 too: it only covers 2 of this table's 13 rows (CSI 300, CSI 1000), so it is
@@ -51,12 +54,22 @@ not used - the bottom-up consensus above reproduces the same order of
 magnitude for CSI 300 (~10-12%/y vs Danjuan's implied ~13%) while covering
 every row.
 
-SNAPSHOTS
-Like the P/E itself, every computed value is appended (append-only, dedup
-by day) to the `pe_cache` tab under the suffixed keys "<key>__growth"
-(2-year CAGR), "<key>__growth1" (one-year) and "<key>__growthcov" (coverage
-%); the next visitors of the day are served from the cache, so the ~60 s of
-live requests normally run once per day after the 17:30 close refresh.
+STATIC CACHE MODEL (v15)
+Growth forecasts drift over weeks, but the live bottom-up computation takes
+minutes (the HK rows alone are one HTTP request per stock on ET Net), and it
+used to run inside the dashboard render on every cold start / cache expiry -
+visitors waited several minutes for the table. Since v15 the growth values
+are STATIC and the dashboard never fetches them live:
+- get_growth_table() only READS. Wind overrides (wind_medians.growth_pct)
+  beat the newest snapshot stored in the `pe_cache` tab under "<key>__growth"
+  (2-year CAGR), "<key>__growth1" (one-year) and "<key>__growthcov"
+  (coverage %); the newest stored date per key wins, whatever its age.
+- compute_growth_live() is the slow live path (2-4 min). It is called ONLY
+  from the "Пересчитать" button on the Manage page (which appends a fresh
+  snapshot to pe_cache; append-only, same-day re-runs append again and the
+  newest row wins) or offline from a script.
+- The dashboard PEG therefore combines the DAILY P/E (updated as before)
+  with the STATIC cached growth - exactly the requested behaviour.
 """
 from __future__ import annotations
 
@@ -70,7 +83,7 @@ import pandas as pd
 import requests
 import streamlit as st
 
-from utils import sheets_db, data_fetch
+from utils import sheets_db
 from utils.index_valuation import (
     INDEX_PE_CONFIG,
     NEW_ENERGY_PARTS,
@@ -78,8 +91,8 @@ from utils.index_valuation import (
     UA,
     WIND_MEDIAN_TAB,
     PE_TTM_FIELD_HK,
+    BEIJING_TZ,
     _get,
-    _after_close,
     _cnindex_pe,
     _csindex_pe,
     _composite_new_energy_pe,
@@ -427,12 +440,13 @@ def _hk_growth(etf: str) -> tuple[Optional[float], Optional[float], float]:
 # Manual overrides: growth_pct column of the wind_medians tab
 # --------------------------------------------------------------------------- #
 @st.cache_data(ttl=1800, show_spinner=False)
-def _wind_growth_overrides() -> dict[str, float]:
-    """{key_or_code: growth_pct} from the `wind_medians` tab (the same tab
-    the P/E medians use; the growth_pct column is optional). Row key
-    ('semi', 'new_energy'), index code ('980017') or ETF code ('159545')
-    all work; values are percents (13.2 or '13,2')."""
-    out: dict[str, float] = {}
+def _wind_growth_overrides() -> dict[str, dict]:
+    """{key_or_code: {'pct': growth_pct, 'date': 'YYYY-MM-DD' or None}} from
+    the `wind_medians` tab (the same tab the P/E medians use; the growth_pct
+    and growth_date columns are optional). Row key ('semi', 'new_energy'),
+    index code ('980017') or ETF code ('159545') all work; values are
+    percents (13.2 or '13,2'), the date is free-form text shown as-is."""
+    out: dict[str, dict] = {}
     try:
         df = sheets_db.read_df(WIND_MEDIAN_TAB)
     except Exception:
@@ -448,8 +462,13 @@ def _wind_growth_overrides() -> dict[str, float]:
             val = float(raw)
         except (TypeError, ValueError):
             continue
-        if key and val > -100:
-            out[key] = val
+        if not key or val <= -100:
+            continue
+        d = row.get("growth_date", None)
+        dtext = str(d).strip() if d is not None else ""
+        if dtext.lower() in ("", "nan", "none", "nat"):
+            dtext = ""
+        out[key] = {"pct": val, "date": dtext or None}
     return out
 
 
@@ -501,37 +520,54 @@ def _composite_growth(cons: pd.DataFrame,
 
 
 # --------------------------------------------------------------------------- #
-# pe_cache snapshot (append-only, dedup by day) - same pattern as the P/E
+# pe_cache snapshot (append-only; the newest row per key wins)
 # --------------------------------------------------------------------------- #
-def _read_growth_cache(cache_df: pd.DataFrame, target_date: str
-                       ) -> dict[str, dict]:
-    """{'<key>': {'cagr': x, 'g1': y, 'cov': z}} for rows already stored
-    for target_date under the __growth suffixed keys."""
+def _read_growth_cache(cache_df: pd.DataFrame) -> dict[str, dict]:
+    """{'<key>': {'cagr': x, 'g1': y, 'cov': z, 'date': 'YYYY-MM-DD'}} - the
+    NEWEST stored snapshot for every growth key, whatever its date (growth
+    values are static between refreshes). When the same (date, key) appears
+    more than once (a same-day re-run) the last sheet row wins."""
     out: dict[str, dict] = {}
     try:
         if cache_df.empty or "date" not in cache_df.columns:
             return out
-        cached = cache_df[cache_df["date"].astype(str).str.strip() == target_date]
-        for _, r in cached.iterrows():
-            k = str(r["index_key"]).strip()
+        df = cache_df.copy()
+        df["_d"] = df["date"].astype(str).str.strip().str.split(" ").str[0]
+        # stable sort: sheet order is kept within one date, so iterating in
+        # order makes the LAST appended row win; the date sort makes a newer
+        # snapshot beat an older one wherever it sits in the sheet
+        df = df.sort_values("_d", kind="stable")
+        for _, r in df.iterrows():
+            k = str(r.get("index_key", "")).strip()
             try:
                 v = float(r["pe"])
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, KeyError):
                 continue
-            if k.endswith(GROWTH_SUFFIX):
-                out.setdefault(k[:-len(GROWTH_SUFFIX)], {})["cagr"] = v
-            elif k.endswith(GROWTH1_SUFFIX):
-                out.setdefault(k[:-len(GROWTH1_SUFFIX)], {})["g1"] = v
-            elif k.endswith(GROWTH_COV_SUFFIX):
-                out.setdefault(k[:-len(GROWTH_COV_SUFFIX)], {})["cov"] = v
+            d = str(r["_d"])
+            for suffix, field in ((GROWTH_SUFFIX, "cagr"),
+                                  (GROWTH1_SUFFIX, "g1"),
+                                  (GROWTH_COV_SUFFIX, "cov")):
+                if not k.endswith(suffix):
+                    continue
+                e = out.setdefault(k[:-len(suffix)], {})
+                e[field] = v
+                if d >= e.get("_d", ""):
+                    e["_d"] = d
+                break
     except Exception:
         return out
+    for e in out.values():
+        e["date"] = e.pop("_d", None)
     return out
 
 
 def _append_growth_snapshot(target_date: str,
-                            rows_by_key: dict[str, dict]) -> None:
-    """Append today's growth values to `pe_cache` (append-only, dedup)."""
+                            rows_by_key: dict[str, dict],
+                            force: bool = False) -> None:
+    """Append growth values to `pe_cache` (append-only). Without force a
+    (date, key) pair is written only once; with force=True (the Manage
+    re-run) rows are appended again and _read_growth_cache's last-row-wins
+    makes the newest values win."""
     try:
         cached = sheets_db.read_df("pe_cache")
         existing: set = set()
@@ -545,46 +581,31 @@ def _append_growth_snapshot(target_date: str,
                                   (GROWTH1_SUFFIX, "g1"),
                                   (GROWTH_COV_SUFFIX, "cov")):
                 v = d.get(field)
-                if v is not None and (target_date, cfg["key"] + suffix) not in existing:
+                if v is None:
+                    continue
+                k = cfg["key"] + suffix
+                if force or (target_date, k) not in existing:
                     rows.append({"date": target_date,
-                                 "index_key": cfg["key"] + suffix,
+                                 "index_key": k,
                                  "pe": f"{float(v):.4f}"})
         if rows:
             sheets_db.append_rows("pe_cache", rows)
             _read_pe_cache_cached.clear()
     except Exception:
-        pass  # best-effort snapshot, never break the dashboard
+        pass  # best-effort snapshot, never break the caller
 
 
 # --------------------------------------------------------------------------- #
-# Orchestration
+# Live computation - SLOW (2-4 min), Manage page / offline scripts only,
+# never the dashboard render
 # --------------------------------------------------------------------------- #
-@st.cache_data(ttl=3600, show_spinner=False)
-def get_growth_table() -> pd.DataFrame:
-    """
-    DataFrame[index_key, label, growth_cagr, growth_1y, coverage]:
-    bottom-up consensus expected net-profit growth for every row of the P/E
-    table. growth_cagr is the 2-year CAGR in PERCENT (11.8 = +11.8%/y),
-    growth_1y the one-year figure, coverage the % of index weight (A-share
-    rows) or of holdings' TTM earnings (HK rows) the consensus covers.
-    None -> the UI shows '-'. Wind overrides (growth_pct of wind_medians)
-    beat everything; a cached pe_cache snapshot for the last completed
-    trading day is served when present, and a fresh one is appended after
-    the close so the slow part runs once per day.
-    """
-    try:
-        target = data_fetch._get_last_trading_day()
-    except Exception:
-        target = None
-    if not target:
-        target = datetime.now().strftime("%Y-%m-%d")
-
-    cache_df = _read_pe_cache_cached()
-    try:
-        cached = _read_growth_cache(cache_df, target) if target else {}
-    except Exception:
-        cached = {}
-
+def compute_growth_live() -> dict[str, dict]:
+    """{key: {'cagr': pct, 'g1': pct, 'cov': pct}} - the LIVE bottom-up
+    consensus for every row of the P/E table (percent, coverage-gated: rows
+    below GROWTH_MIN_COVERAGE come back as None/None/cov). One pass over
+    Eastmoney's consensus pages, the official constituent lists, gtimg
+    shares and one ET Net request per HK stock. Refresh it via the Manage
+    page button or an offline script; the dashboard only reads snapshots."""
     # --- shared A-share inputs (one pass for all rows) ---
     cons = _respredict_all()
     shares: dict[str, float] = {}
@@ -607,14 +628,9 @@ def get_growth_table() -> pd.DataFrame:
         except Exception:
             shares = {}
 
-    wind = _wind_growth_overrides()
-
     rows_by_key: dict[str, dict] = {}
     for cfg in INDEX_PE_CONFIG:
         key = cfg["key"]
-        if key in cached and cached[key].get("cagr") is not None:
-            rows_by_key[key] = cached[key]
-            continue
         g1 = g2 = None
         cov = 0.0
         try:
@@ -639,42 +655,82 @@ def get_growth_table() -> pd.DataFrame:
             g2 = g2 * 100.0
         rows_by_key[key] = {"cagr": g2, "g1": g1, "cov": cov}
 
-    # --- wind overrides beat everything ---
-    for cfg in INDEX_PE_CONFIG:
-        key = cfg["key"]
-        code = str(cfg.get("code") or "")
-        etf = str(cfg.get("etf") or cfg.get("etf_fallback") or "")
-        val = wind.get(key)
-        if val is None and code and code in wind:
-            val = wind[code]
-        if val is None and etf and etf in wind:
-            val = wind[etf]
-        if val is not None:
-            rows_by_key[key] = {"cagr": val, "g1": val, "cov": 100.0}
-
     # --- coverage gate: below GROWTH_MIN_COVERAGE the row shows '-' ---
     for cfg in INDEX_PE_CONFIG:
         d = rows_by_key.get(cfg["key"]) or {}
         cov = d.get("cov") or 0.0
         if cov < GROWTH_MIN_COVERAGE:
             rows_by_key[cfg["key"]] = {"cagr": None, "g1": None, "cov": cov}
+    return rows_by_key
 
-    if _after_close() and target:
-        _append_growth_snapshot(target, rows_by_key)
+
+def refresh_growth_from_sources() -> dict[str, dict]:
+    """Manage-page entry point: run the live computation ONCE and snapshot
+    the result into pe_cache under today's (Beijing) date. force=True, so
+    clicking again the same day appends a newer row that wins. Returns the
+    computed rows_by_key for the preview table."""
+    rows = compute_growth_live()
+    today = datetime.now(BEIJING_TZ).strftime("%Y-%m-%d")
+    _append_growth_snapshot(today, rows, force=True)
+    return rows
+
+
+# --------------------------------------------------------------------------- #
+# What the dashboard calls: Wind overrides + newest pe_cache snapshot.
+# No network requests at all - the table is instant.
+# --------------------------------------------------------------------------- #
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_growth_table() -> pd.DataFrame:
+    """
+    DataFrame[index_key, label, growth_cagr, growth_1y, coverage,
+    growth_date, source] - the STATIC consensus growth the P/E table uses.
+    growth_cagr is the 2-year CAGR in PERCENT (11.8 = +11.8%/y), growth_1y
+    the one-year figure, coverage the % of index weight (A-share rows) or
+    of holdings' TTM earnings (HK rows) the consensus covers, growth_date
+    the snapshot / Wind date, source 'wind' or 'cache' (None when the row
+    has no value at all -> the UI shows '-').
+
+    Wind overrides (growth_pct of wind_medians) beat the cache; the cache
+    is the newest '<key>__growth' snapshot in pe_cache, whatever its date.
+    This function NEVER runs the live computation - that is
+    compute_growth_live() via the Manage page - so the dashboard table is
+    instant even on a cold start.
+    """
+    cache_df = _read_pe_cache_cached()
+    try:
+        cached = _read_growth_cache(cache_df)
+    except Exception:
+        cached = {}
+    wind = _wind_growth_overrides()
 
     rows = []
     for cfg in INDEX_PE_CONFIG:
-        d = rows_by_key.get(cfg["key"]) or {}
+        key = cfg["key"]
+        code = str(cfg.get("code") or "")
+        etf = str(cfg.get("etf") or cfg.get("etf_fallback") or "")
+        w = wind.get(key)
+        if w is None and code and code in wind:
+            w = wind[code]
+        if w is None and etf and etf in wind:
+            w = wind[etf]
+        if w is not None:
+            rows.append({"index_key": key, "label": cfg["label"],
+                         "growth_cagr": w["pct"], "growth_1y": w["pct"],
+                         "coverage": 100.0, "growth_date": w.get("date"),
+                         "source": "wind"})
+            continue
+        d = cached.get(key) or {}
         cagr = d.get("cagr")
         if cagr is None:
             # rare: no 2-year consensus available -> show the 1-year figure
             cagr = d.get("g1")
-        rows.append({"index_key": cfg["key"], "label": cfg["label"],
-                     "growth_cagr": cagr,
-                     "growth_1y": d.get("g1"),
-                     "coverage": d.get("cov")})
+        rows.append({"index_key": key, "label": cfg["label"],
+                     "growth_cagr": cagr, "growth_1y": d.get("g1"),
+                     "coverage": d.get("cov"), "growth_date": d.get("date"),
+                     "source": "cache" if cagr is not None else None})
     return pd.DataFrame(rows, columns=["index_key", "label", "growth_cagr",
-                                       "growth_1y", "coverage"])
+                                       "growth_1y", "coverage",
+                                       "growth_date", "source"])
 
 
 def peg_from(pe: Optional[float], growth_pct: Optional[float]) -> Optional[float]:
