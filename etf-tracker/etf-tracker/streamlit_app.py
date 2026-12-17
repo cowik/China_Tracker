@@ -342,10 +342,16 @@ def render_dashboard(series_options: dict):
         except Exception:
             growth_df = pd.DataFrame()
         growth_dates: list[str] = []
+        growth_year = None
         if not growth_df.empty:
             growth_dates = [str(d) for d in growth_df["growth_date"].dropna().tolist()
                             if str(d).strip()]
+            years = [int(y) for y in growth_df["growth_year"].dropna().tolist()]
+            if years:
+                growth_year = max(years)
         growth_asof = f"расчёт от {max(growth_dates)}" if growth_dates else ""
+        growth_header = (f"Рост прибыли {growth_year} (прогноз), %"
+                         if growth_year else "Прогноз роста прибыли, %")
         if not pe_df.empty:
             # median column as text: "45.12" or "—". Wind overrides show up
             # exactly like the official csindex medians - no markers.
@@ -378,7 +384,7 @@ def render_dashboard(series_options: dict):
                     "—" if vol is None or pd.isna(vol)
                     else f"{float(vol):.1f}%")
                 gk = growth_by_key.get(str(r["index_key"]))
-                g = gk.get("growth_cagr") if gk is not None else None
+                g = gk.get("growth") if gk is not None else None
                 if g is None or pd.isna(g):
                     growth_col.append("—")
                 else:
@@ -394,7 +400,7 @@ def render_dashboard(series_options: dict):
             display_df["Медиана P/E, 5 лет"] = med_col
             display_df["Бета (к CSI 300)"] = beta_col
             display_df["Волатильность, % год."] = vol_col
-            display_df["Прогноз роста прибыли, % год"] = growth_col
+            display_df[growth_header] = growth_col
             display_df["PEG"] = peg_col
             display_df.index.name = None
             styled_pe = display_df.style.format({"P/E (TTM)": "{:.2f}"}, na_rep="—")
@@ -409,8 +415,9 @@ def render_dashboard(series_options: dict):
                 "их ETF на A-share в юанях (с реинвестированием). "
                 "Прогноз роста прибыли — консенсус аналитиков (суммарная "
                 "чистая прибыль участников индекса: A-акции — сводный "
-                "прогноз Eastmoney, Гонконг — ET Net), показан 2-летний "
-                "CAGR от последнего отчётного года"
+                "прогноз Eastmoney, Гонконг — ET Net): ожидаемый рост "
+                + (f"за {growth_year} год к {growth_year - 1}-му" if growth_year
+                   else "прибыли на год вперёд")
                 + (f" ({growth_asof})" if growth_asof else "")
                 + ". PEG = дневной P/E / этот рост, не считается "
                 "при росте ≤ 0 или > 100% в год."
