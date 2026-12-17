@@ -5,7 +5,7 @@ import io
 import openpyxl
 from openpyxl.chart import LineChart, Reference
 
-from utils import sheets_db, data_fetch, returns, auth
+from utils import sheets_db, data_fetch, returns, auth, index_growth
 
 st.set_page_config(page_title="Manage - Portfolio Tracker", layout="wide")
 auth.require_password()
@@ -13,7 +13,7 @@ auth.require_password()
 st.title("🔧 Manage")
 
 PORTFOLIOS = sheets_db.get_portfolios()
-sections = list(PORTFOLIOS.values()) + ["Watchlist ETFs", "Backtest history upload", "Manage Portfolios", "Reorder Items", "Export Chart to Excel"]
+sections = list(PORTFOLIOS.values()) + ["Watchlist ETFs", "Backtest history upload", "Manage Portfolios", "Reorder Items", "Export Chart to Excel", "Прогнозы роста прибыли (PEG)"]
 section = st.sidebar.radio("Section", sections)
 
 POSITION_COLS = {
@@ -503,3 +503,87 @@ elif section == "Export Chart to Excel":
                 st.success("Excel file is ready — click the button above to download.")
             except Exception as e:
                 st.error(f"Could not build Excel: {e}")
+
+elif section == "Прогнозы роста прибыли (PEG)":
+    st.subheader("Прогнозы роста прибыли и PEG")
+    if st.session_state.pop("growth_refresh_ok", False):
+        st.success("Прогнозы пересчитаны и сохранены в кэш (pe_cache) — таблица ниже обновлена.")
+    st.caption(
+        "Прогнозный рост прибыли — **статичное значение** в кэше (`pe_cache`): "
+        "он меняется медленно, а живой расчёт занимает минуты. Мультипликаторы "
+        "(P/E, бета, волатильность) обновляются каждый день как обычно, а PEG на "
+        "главной странице считается как «свежий дневной P/E / статичный прогноз "
+        "роста». Обновить прогноз можно кнопкой ниже (открытые источники) или "
+        "вручную из Wind — см. инструкцию."
+    )
+
+    try:
+        gdf = index_growth.get_growth_table()
+    except Exception:
+        gdf = pd.DataFrame()
+
+    if gdf.empty:
+        st.info("Кэш прогнозов пуст: нажмите «Пересчитать», чтобы заполнить его в первый раз.")
+    else:
+        show = gdf.copy()
+        show["source"] = show["source"].map(
+            {"wind": "Wind", "cache": "кэш"}).fillna("—")
+        show = show.rename(columns={
+            "index_key": "Ключ (для Wind)",
+            "label": "Ряд",
+            "growth_cagr": "Рост, %/год (CAGR 2 года)",
+            "growth_1y": "Рост за 1 год, %",
+            "coverage": "Покрытие, %",
+            "growth_date": "Дата расчёта",
+            "source": "Источник",
+        })
+        st.dataframe(show, use_container_width=True, hide_index=True)
+        dates = [str(d) for d in gdf["growth_date"].dropna().tolist()
+                 if str(d).strip()]
+        if dates:
+            st.caption(f"Самый свежий расчёт: {max(dates)}.")
+        empty_rows = int(gdf["growth_cagr"].isna().sum())
+        if empty_rows:
+            st.caption(
+                f"Строк без значения: {empty_rows} (нет консенсуса с покрытием "
+                f"≥ {int(index_growth.GROWTH_MIN_COVERAGE)}%). Введите для них "
+                "значение из Wind — см. инструкцию ниже."
+            )
+
+    st.divider()
+    st.write("**Обновить прогнозы**")
+    if st.button("🔄 Пересчитать из открытых источников (2–4 минуты)", type="primary"):
+        with st.spinner(
+            "Живой расчёт консенсуса: Eastmoney (A-акции) + ET Net (Гонконг), "
+            "по одной акции за запрос. Это займёт 2–4 минуты — не закрывайте страницу…"
+        ):
+            try:
+                index_growth.refresh_growth_from_sources()
+                index_growth.get_growth_table.clear()
+                st.session_state["growth_refresh_ok"] = True
+                st.rerun()
+            except Exception as e:
+                st.error(f"Пересчёт не удался: {e}")
+
+    with st.expander("Как обновлять прогнозы из Wind (рекомендуется)"):
+        st.markdown(
+            "1. Откройте Google-таблицу приложения, вкладку **wind_medians** "
+            "(та же, где хранятся медианы P/E).\n"
+            "2. В строке нужного ряда заполните столбец **growth_pct** — "
+            "прогнозный темп роста чистой прибыли из Wind, % в год "
+            "(например `13,2`). Идентификатор в столбце **key** — любой из: "
+            "ключ ряда (`csi300`, `semi`, `ai`, `robot`, `sat`, `autos`, "
+            "`hk_div`, `hk_tech`, `hk_bio`, `csi1000`, `new_energy`, `stable`, "
+            "`value`), код индекса (`000300`, `980017`, …) или код ETF "
+            "(`159545`, `513180`, `159892`, …).\n"
+            "3. По желанию — столбец **growth_date**: дата значения "
+            "(например `2026-12-17`); она показывается в таблице и в подписи "
+            "на главной странице.\n"
+            "4. В Wind это индикаторы группы **万得一致预期** (Wind consensus) — "
+            "например, консенсусный рост чистой прибыли индекса (2-летний CAGR "
+            "или ближайший год). Для гонконгских строк берите консенсус по "
+            "соответствующим индексам.\n"
+            "5. Значение из Wind перекрывает кэш полностью. На главной странице "
+            "оно появится в течение ~1 часа (кэш чтения приложения); PEG "
+            "пересчитается автоматически от дневного P/E."
+        )
