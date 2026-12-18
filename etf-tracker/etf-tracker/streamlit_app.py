@@ -414,13 +414,16 @@ def render_dashboard(series_options: dict):
             st.table(styled_pe)
             years_txt = ", ".join(str(y) for y in growth_years)
             if len(growth_years) >= 2:
-                span = f"{growth_years[-2]}–{growth_years[-1]}"
+                span = f"{growth_years[0]}–{growth_years[-1]}"
+                chain = "×".join(f"(1+рост {y})" for y in growth_years)
+                root_word = ("квадратный" if len(growth_years) == 2
+                             else "кубический" if len(growth_years) == 3
+                             else "корень из")
                 peg_txt = (
                     ". PEG = дневной P/E / среднегодовой темп роста прибыли "
-                    f"за два дальних прогнозных года (CAGR {span}: корень из "
-                    "(1+рост предпоследнего года)×(1+рост последнего года) − 1); "
-                    "если у строки нет прогноза на дальний год — по росту за "
-                    "ближайший из показанных"
+                    f"за все показанные прогнозные годы (сейчас CAGR {span}: "
+                    f"{root_word} корень из {chain} − 1); если каких-то лет "
+                    "нет — по самому длинному непрерывному ряду из доступных"
                 )
             else:
                 peg_txt = ". PEG = дневной P/E / прогнозный рост прибыли"
