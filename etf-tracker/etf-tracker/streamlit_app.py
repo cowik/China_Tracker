@@ -442,9 +442,7 @@ def render_dashboard(series_options: dict):
                 + (f" ({years_txt})" if years_txt else "")
                 + (f", {growth_asof}" if growth_asof else "")
                 + peg_txt
-                + ". PEG не считается при росте ≤ 0 или > 100% в год; ручное "
-                "значение из Wind (вкладка wind_medians, столбец growth_pct) "
-                "перекрывает базу PEG."
+                + ". PEG не считается при росте ≤ 0 или > 100% в год."
             )
         else:
             st.info("Index valuation data is not available right now.")
