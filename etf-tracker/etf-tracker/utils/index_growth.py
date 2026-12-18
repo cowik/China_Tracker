@@ -20,14 +20,16 @@ WHAT IS COMPUTED
   end month (FY ending Jul-Dec -> that calendar year, Jan-Jun -> the
   previous one) with the modal actual year as the anchor.
 - PEG = P/E (TTM, the table's own column) / (the PEG growth basis, in
-  percent). With the third year available the basis is the 2-year CAGR of
-  the two FARTHEST forecast years - CAGR 2027-2028 =
-  ((1+g_y2)*(1+g_y3))**0.5-1, the annualised E[2028]/E[2026] - so the
-  noisy first rebound year (2026) stays out of the ratio; without the
-  third year the basis degrades to the newest single-year growth (the v17
-  behaviour). Shown only when 0 < basis <= PEG_GROWTH_MAX: for negative
-  growth PEG is undefined, and above ~100%/y the ratio is dominated by
-  trough-base rebound effects and stops being comparable across rows.
+  percent). Since v19 the basis is the CAGR of ALL the forecast years the
+  table shows - today the THREE years 2026-2028:
+  CAGR 2026-2028 = ((1+g_y1)*(1+g_y2)*(1+g_y3))**(1/3)-1, the annualised
+  path A[2025] -> E[2028] (the 2026 'rebound year' is part of the span on
+  purpose: the user's chosen definition). When some years are missing the
+  basis falls back to the CAGR of the LONGEST run of consecutive years
+  available (two years -> their CAGR, one year -> that year's growth).
+  Shown only when 0 < basis <= PEG_GROWTH_MAX: for negative growth PEG is
+  undefined, and above ~100%/y the ratio is dominated by trough-base
+  rebound effects and stops being comparable across rows.
 
 SOURCES (all free, all verified live)
 - A-share indices (csindex and cnindex rows + the CSI/CNI parts of the
@@ -68,7 +70,8 @@ not used - the bottom-up consensus above reproduces the same order of
 magnitude for CSI 300 (~10-12%/y vs Danjuan's implied ~13%) while covering
 every row.
 
-STATIC CACHE MODEL (v15; year keys since v17; three years + CAGR basis in v18)
+STATIC CACHE MODEL (v15; year keys since v17; three years in v18; 3-year
+CAGR PEG basis in v19)
 Growth forecasts drift over weeks, but the live bottom-up computation takes
 minutes (the HK rows alone are one HTTP request per stock on ET Net), and it
 used to run inside the dashboard render on every cold start / cache expiry -
@@ -79,13 +82,15 @@ are STATIC and the dashboard never fetches them live:
   (2-year CAGR), "<key>__growth1" (first forecast year), "<key>__growthcov"
   (coverage %) and - since v17 - "<key>__growth<YYYY>" (growth of that
   calendar year, e.g. hk_div__growth2027, hk_div__growth2028); the newest
-  stored date per key wins, whatever its age. The main page shows EVERY
-  year key found (2026 / 2027 / 2028 today); the PEG denominator is the
-  CAGR of the two newest years when both exist (CAGR 2027-2028), else the
-  newest single year; a Wind override replaces the PEG denominator
-  entirely (the year columns keep their cached values). Rows that only
-  have the old v15 keys are approximated from CAGR + first-year growth
-  with an assumed year label.
+  stored date per key wins, whatever its age. The main page shows the
+  NEWEST three year keys found (2026 / 2027 / 2028 today; after the next
+  April reporting season the window slides to 2027/2028/2029 by itself);
+  the PEG denominator is the CAGR of ALL the shown years (CAGR 2026-2028
+  today), falling back to the longest run of consecutive years available
+  when some years are missing; a Wind override replaces the PEG
+  denominator entirely (the year columns keep their cached values). Rows
+  that only have the old v15 keys are approximated from CAGR + first-year
+  growth with an assumed year label.
 - compute_growth_live() is the slow live path (2-4 min). It is called ONLY
   from the "Пересчитать" button on the Manage page (which appends a fresh
   snapshot to pe_cache; append-only, same-day re-runs append again and the
@@ -132,6 +137,7 @@ GROWTH1_SUFFIX = "__growth1"      # pe_cache key: one-year growth, percent
 GROWTH_COV_SUFFIX = "__growthcov"  # pe_cache key: coverage, % of weight
 GROWTH_MIN_COVERAGE = 30.0        # below this the row shows "-" (not representative)
 PEG_GROWTH_MAX = 100.0            # PEG hidden when g > this (trough-rebound noise)
+N_TABLE_ROWS = len(INDEX_PE_CONFIG)  # rows of the P/E table (for reports)
 ETNET_PAUSE = 0.2                 # polite pacing between ET Net requests
 ETNET_MAX_STOCKS = 120            # hard cap per ETF (full lists are ~50-90)
 FX_TO_HKD = {"HKD": 1.0, "CNY": 1.087, "USD": 7.8}  # fixed, good enough for ratios
@@ -704,56 +710,72 @@ def _read_growth_cache(cache_df: pd.DataFrame) -> dict[str, dict]:
 
 def _append_growth_snapshot(target_date: str,
                             rows_by_key: dict[str, dict],
-                            force: bool = False) -> None:
-    """Append growth values to `pe_cache` (append-only). Without force a
-    (date, key) pair is written only once; with force=True (the Manage
-    re-run) rows are appended again and _read_growth_cache's last-row-wins
-    makes the newest values win. Writes the classic keys (__growth,
-    __growth1, __growthcov) AND the year keys (<key>__growth2026 /
-    <key>__growth2027 / <key>__growth2028) so both the old and the new
-    readers work."""
+                            force: bool = False) -> int:
+    """Append growth values to `pe_cache` (append-only); returns the number
+    of rows appended. Without force a (date, key) pair is written only
+    once; with force=True (the Manage re-run) rows are appended again and
+    _read_growth_cache's last-row-wins makes the newest values win. Writes
+    the classic keys (__growth, __growth1, __growthcov) AND the year keys
+    (<key>__growth2026 / <key>__growth2027 / <key>__growth2028) so both
+    the old and the new readers work.
+
+    A FAILED WRITE IS NO LONGER SILENT (v19): it raises RuntimeError so the
+    Manage button can show it - a silent no-op here used to look exactly
+    like a successful refresh ("nothing appeared after the click"). Only
+    the read of the existing cache stays best-effort: duplicates are
+    harmless because the newest appended row wins anyway."""
+    existing: set = set()
     try:
         cached = sheets_db.read_df("pe_cache")
-        existing: set = set()
         if not cached.empty:
             existing = set(zip(cached["date"].astype(str).str.strip(),
                                cached["index_key"].astype(str).str.strip()))
-        rows = []
-        for cfg in INDEX_PE_CONFIG:
-            d = rows_by_key.get(cfg["key"]) or {}
-            wanted = [(GROWTH_SUFFIX, "cagr"),
-                      (GROWTH1_SUFFIX, "g1"),
-                      (GROWTH_COV_SUFFIX, "cov")]
-            # year keys: <key>__growth<y1> = first-year growth,
-            # <key>__growth<y2> = second-year, <key>__growth<y3> =
-            # third-year (2028) growth
-            if d.get("y1") and d.get("g1") is not None:
-                wanted.append((f"__growth{int(d['y1'])}", "g1"))
-            if d.get("y2") and d.get("g2y") is not None:
-                wanted.append((f"__growth{int(d['y2'])}", "g2y"))
-            if d.get("y3") and d.get("g3y") is not None:
-                wanted.append((f"__growth{int(d['y3'])}", "g3y"))
-            for suffix, field in wanted:
-                v = d.get(field)
-                if v is None:
-                    continue
-                k = cfg["key"] + suffix
-                if force or (target_date, k) not in existing:
-                    rows.append({"date": target_date,
-                                 "index_key": k,
-                                 "pe": f"{float(v):.4f}"})
-        if rows:
-            sheets_db.append_rows("pe_cache", rows)
-            _read_pe_cache_cached.clear()
     except Exception:
-        pass  # best-effort snapshot, never break the caller
+        existing = set()
+    rows = []
+    for cfg in INDEX_PE_CONFIG:
+        d = rows_by_key.get(cfg["key"]) or {}
+        wanted = [(GROWTH_SUFFIX, "cagr"),
+                  (GROWTH1_SUFFIX, "g1"),
+                  (GROWTH_COV_SUFFIX, "cov")]
+        # year keys: <key>__growth<y1> = first-year growth,
+        # <key>__growth<y2> = second-year, <key>__growth<y3> =
+        # third-year (2028) growth
+        if d.get("y1") and d.get("g1") is not None:
+            wanted.append((f"__growth{int(d['y1'])}", "g1"))
+        if d.get("y2") and d.get("g2y") is not None:
+            wanted.append((f"__growth{int(d['y2'])}", "g2y"))
+        if d.get("y3") and d.get("g3y") is not None:
+            wanted.append((f"__growth{int(d['y3'])}", "g3y"))
+        for suffix, field in wanted:
+            v = d.get(field)
+            if v is None:
+                continue
+            k = cfg["key"] + suffix
+            if force or (target_date, k) not in existing:
+                rows.append({"date": target_date,
+                             "index_key": k,
+                             "pe": f"{float(v):.4f}"})
+    if not rows:
+        return 0
+    try:
+        sheets_db.append_rows("pe_cache", rows)
+    except Exception as e:
+        raise RuntimeError(
+            f"Не удалось записать прогнозы в Google-таблицу (вкладка "
+            f"pe_cache): {e}") from e
+    try:
+        _read_pe_cache_cached.clear()
+    except Exception:
+        pass
+    return len(rows)
 
 
 # --------------------------------------------------------------------------- #
 # Live computation - SLOW (2-4 min), Manage page / offline scripts only,
 # never the dashboard render
 # --------------------------------------------------------------------------- #
-def compute_growth_live() -> dict[str, dict]:
+def compute_growth_live(issues: Optional[list] = None) -> dict[str, dict]:
     """{key: {'cagr': pct, 'g1': pct, 'g2y': pct, 'g3y': pct, 'cov': pct,
     'y1': year, 'y2': year, 'y3': year}} - the LIVE bottom-up consensus for
     every row of the P/E table (growth in PERCENT, years are exact calendar
@@ -761,7 +783,15 @@ def compute_growth_live() -> dict[str, dict]:
     growth fields None). One pass over Eastmoney's consensus pages, the
     official constituent lists, gtimg shares and one ET Net request per HK
     stock. Refresh it via the Manage page button or an offline script; the
-    dashboard only reads snapshots."""
+    dashboard only reads snapshots.
+
+    `issues` (v19): an optional list; when passed, human-readable notes are
+    appended (source failures, rows without data) so the Manage button can
+    SHOW why a refresh produced nothing instead of failing silently."""
+    def _note(msg: str):
+        if issues is not None:
+            issues.append(msg)
+
     # --- shared A-share inputs (one pass for all rows) ---
     cons = _respredict_all()
     if cons.empty:
@@ -773,6 +803,10 @@ def compute_growth_live() -> dict[str, dict]:
         except Exception:
             pass
         cons = _respredict_all()
+    if cons.empty:
+        _note("Консенсус Eastmoney не получен (пустой ответ после повторной "
+              "попытки) — строки A-акций и «Новая энергетика» без данных; "
+              "Гонконг считается дальше")
     shares: dict[str, float] = {}
     if not cons.empty:
         a_share_codes: list[str] = []
@@ -818,8 +852,9 @@ def compute_growth_live() -> dict[str, dict]:
                     d = _hk_growth(etf)
             elif src == "composite":
                 d = _composite_growth(cons, shares)
-        except Exception:
+        except Exception as e:
             d = _empty_growth()
+            _note(f"{cfg['label']}: живой расчёт не удался ({e})")
         # sources return fractions; the table/cache/PEG work in percent
         for f in ("g1", "g2y", "g3y", "cagr"):
             if d.get(f) is not None:
@@ -866,31 +901,69 @@ def compute_growth_live() -> dict[str, dict]:
             pass
 
     # --- coverage gate: below GROWTH_MIN_COVERAGE the row shows '-' ---
+    gated: list[str] = []
     for cfg in INDEX_PE_CONFIG:
         d = rows_by_key.get(cfg["key"]) or {}
         cov = d.get("cov") or 0.0
         if cov < GROWTH_MIN_COVERAGE:
-            gated = _empty_growth()
-            gated["cov"] = cov
-            rows_by_key[cfg["key"]] = gated
+            gated.append(cfg["label"])
+            gated_row = _empty_growth()
+            gated_row["cov"] = cov
+            rows_by_key[cfg["key"]] = gated_row
+    if gated:
+        _note("Без прогноза (источник не ответил или покрытие < "
+              f"{GROWTH_MIN_COVERAGE:.0f}%): {', '.join(gated)} — для этих "
+              "строк можно вписать значение из Wind")
     return rows_by_key
 
 
-def refresh_growth_from_sources() -> dict[str, dict]:
+def refresh_growth_from_sources() -> dict:
     """Manage-page entry point: run the live computation ONCE and snapshot
     the result into pe_cache under today's (Beijing) date. force=True, so
-    clicking again the same day appends a newer row that wins. Returns the
-    computed rows_by_key for the preview table."""
-    rows = compute_growth_live()
+    clicking again the same day appends a newer row that wins. Returns
+    {'rows': rows_by_key, 'written': n_rows_appended_to_pe_cache,
+    'issues': [str, ...]} and RAISES RuntimeError when the pe_cache write
+    fails - the Manage button shows it (v18 swallowed the write error,
+    which looked exactly like a successful refresh that changed nothing)."""
+    issues: list[str] = []
+    rows = compute_growth_live(issues=issues)
     today = datetime.now(BEIJING_TZ).strftime("%Y-%m-%d")
-    _append_growth_snapshot(today, rows, force=True)
-    return rows
+    written = _append_growth_snapshot(today, rows, force=True)
+    return {"rows": rows, "written": written, "issues": issues}
 
 
 # --------------------------------------------------------------------------- #
 # What the dashboard calls: Wind overrides + newest pe_cache snapshot.
 # No network requests at all - the table is instant.
 # --------------------------------------------------------------------------- #
+def _peg_basis_from_years(pairs: list[tuple[int, float]]) -> tuple[Optional[float],
+                                                                     Optional[str]]:
+    """The PEG denominator (v19) from the shown (year, growth%) pairs:
+    the CAGR of the LONGEST run of CONSECUTIVE years - today all three
+    forecast years, CAGR 2026-2028 = ((1+g26)*(1+g27)*(1+g28))**(1/3)-1,
+    the annualised path A[2025] -> E[2028]. Two years -> their 2-year CAGR;
+    a single year (or a gap) -> that year's growth. Returns
+    (basis_pct or None, human label or None)."""
+    clean = sorted((int(y), float(g)) for y, g in pairs if g is not None)
+    if not clean:
+        return None, None
+    runs: list[list[tuple[int, float]]] = []
+    for y, g in clean:
+        if runs and runs[-1][-1][0] == y - 1:
+            runs[-1].append((y, g))
+        else:
+            runs.append([(y, g)])
+    # longest run first, the newest one wins ties
+    run = max(runs, key=lambda r: (len(r), r[-1][0]))
+    if len(run) == 1:
+        return run[0][1], f"рост {run[0][0]}"
+    prod = 1.0
+    for _, g in run:
+        prod *= 1.0 + g / 100.0
+    basis = (prod ** (1.0 / len(run)) - 1.0) * 100.0
+    return basis, f"CAGR {run[0][0]}–{run[-1][0]}"
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_growth_table() -> pd.DataFrame:
     """
@@ -901,19 +974,22 @@ def get_growth_table() -> pd.DataFrame:
 
     growth_prev / growth / growth_next are the YEAR-SPECIFIC forecasts in
     PERCENT for the first / second / third consensus forecast years
-    (today 2026 / 2027 / 2028; +12.0 = the aggregate net profit of the
-    index is expected to grow 12% in that year). cagr_2y is the classic
-    2-year CAGR (actual -> second year), kept for the Manage reference
-    table. coverage is the % of index weight (A-share rows) or of
-    holdings' TTM earnings (HK rows) the consensus covers; growth_date
-    the snapshot / Wind date; source 'wind' or 'cache' (None when the row
-    has no value at all -> the UI shows '-').
+    (today 2026 / 2027 / 2028; the NEWEST three year keys found - after
+    the next April reporting season the window slides forward by itself).
+    +12.0 = the aggregate net profit of the index is expected to grow 12%
+    in that year. cagr_2y is the classic 2-year CAGR (actual -> second
+    year), kept for the Manage reference table. coverage is the % of index
+    weight (A-share rows) or of holdings' TTM earnings (HK rows) the
+    consensus covers; growth_date the snapshot / Wind date; source 'wind'
+    or 'cache' (None when the row has no value at all -> the UI shows '-').
 
     peg_growth is the PEG DENOMINATOR and peg_basis a short human label
-    of it: with the third year available - the 2-year CAGR of the two
-    FARTHEST forecast years, CAGR 2027-2028 =
-    ((1+g_y2)*(1+g_y3))**0.5-1 (the annualised E[2028]/E[2026]); without
-    it - the newest single-year growth (the v17 behaviour).
+    of it (v19): the CAGR of ALL the shown forecast years - today the
+    three years 2026-2028, CAGR 2026-2028 =
+    ((1+g_y1)*(1+g_y2)*(1+g_y3))**(1/3)-1, the annualised A[2025] ->
+    E[2028] path. When some years are missing the basis is the CAGR of
+    the longest run of consecutive years available (a single year -> that
+    year's growth).
 
     Priority per row: (1) a Wind override (growth_pct of wind_medians)
     replaces peg_growth ENTIRELY (peg_basis 'Wind'; the year columns keep
@@ -965,13 +1041,17 @@ def get_growth_table() -> pd.DataFrame:
                 base_row["growth"] = by_year[years[0]]
                 base_row["growth_year"] = years[0]
             else:
-                base_row["growth_prev"] = by_year[years[0]]
-                base_row["growth_prev_year"] = years[0]
-                base_row["growth"] = by_year[years[1]]
-                base_row["growth_year"] = years[1]
-            if len(years) >= 3:
-                base_row["growth_next"] = by_year[years[2]]
-                base_row["growth_next_year"] = years[2]
+                # the NEWEST three forecast years; when a fourth year key
+                # appears (after the next April reporting season) the
+                # window slides forward by itself
+                shown = years[-3:]
+                base_row["growth_prev"] = by_year[shown[0]]
+                base_row["growth_prev_year"] = shown[0]
+                base_row["growth"] = by_year[shown[1]]
+                base_row["growth_year"] = shown[1]
+                if len(shown) >= 3:
+                    base_row["growth_next"] = by_year[shown[2]]
+                    base_row["growth_next_year"] = shown[2]
             base_row["source"] = "cache"
         elif d.get("g1") is not None:
             # old v15 snapshot: derive the second-year growth
@@ -987,25 +1067,26 @@ def get_growth_table() -> pd.DataFrame:
                 base_row["growth"] = g1
                 base_row["growth_year"] = assumed_y2 - 1
             base_row["source"] = "cache"
-        # --- the PEG denominator ---
+        # --- the PEG denominator (v19): the CAGR of ALL the shown forecast
+        # years (CAGR 2026-2028 today); when years are missing - the CAGR
+        # of the longest run of consecutive years, a single year -> itself
         if w is not None:
             base_row["peg_growth"] = w["pct"]
             base_row["peg_basis"] = "Wind"
             base_row["coverage"] = 100.0
             base_row["growth_date"] = w.get("date")
             base_row["source"] = "wind"
-        elif (base_row["growth"] is not None
-              and base_row["growth_next"] is not None):
-            g2 = float(base_row["growth"])
-            g3 = float(base_row["growth_next"])
-            base_row["peg_growth"] = (
-                ((1.0 + g2 / 100.0) * (1.0 + g3 / 100.0)) ** 0.5
-            ) * 100.0 - 100.0
-            base_row["peg_basis"] = (f"CAGR {base_row['growth_year']}"
-                                     f"–{base_row['growth_next_year']}")
-        elif base_row["growth"] is not None:
-            base_row["peg_growth"] = float(base_row["growth"])
-            base_row["peg_basis"] = f"рост {base_row['growth_year']}"
+        else:
+            pairs = []
+            for vcol, ycol in (("growth_prev", "growth_prev_year"),
+                               ("growth", "growth_year"),
+                               ("growth_next", "growth_next_year")):
+                y, v = base_row.get(ycol), base_row.get(vcol)
+                if y is not None and v is not None:
+                    pairs.append((int(y), float(v)))
+            peg_g, peg_lbl = _peg_basis_from_years(pairs)
+            base_row["peg_growth"] = peg_g
+            base_row["peg_basis"] = peg_lbl
         rows.append(base_row)
     return pd.DataFrame(rows, columns=[
         "index_key", "label", "growth_prev", "growth_prev_year", "growth",
@@ -1015,10 +1096,10 @@ def get_growth_table() -> pd.DataFrame:
 
 def peg_from(pe: Optional[float], growth_pct: Optional[float]) -> Optional[float]:
     """PEG = P/E (TTM) / growth(%). Called with the PEG basis of the row
-    (the CAGR of the two farthest forecast years, or the newest single
-    year, or a Wind override). None when either input is missing, the
-    growth is not positive, or it exceeds PEG_GROWTH_MAX (above that the
-    trough-rebound effect makes the ratio incomparable)."""
+    (the CAGR of all the shown forecast years, or a Wind override). None
+    when either input is missing, the growth is not positive, or it
+    exceeds PEG_GROWTH_MAX (above that the trough-rebound effect makes the
+    ratio incomparable)."""
     if pe is None or growth_pct is None:
         return None
     if not (0.0 < growth_pct <= PEG_GROWTH_MAX):
