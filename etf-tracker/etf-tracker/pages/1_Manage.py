@@ -506,18 +506,28 @@ elif section == "Export Chart to Excel":
 
 elif section == "Прогнозы роста прибыли (PEG)":
     st.subheader("Прогнозы роста прибыли и PEG")
-    if st.session_state.pop("growth_refresh_ok", False):
-        st.success("Прогнозы пересчитаны и сохранены в кэш (pe_cache) — таблица ниже обновлена.")
-    st.caption(
-        "Прогнозный рост прибыли — **статичное значение** в кэше (`pe_cache`): "
-        "он меняется медленно, а живой расчёт занимает минуты. На главной "
-        "странице — столбцы роста суммарной чистой прибыли за каждый "
-        "прогнозный год (сейчас 2026, 2027 и 2028), а PEG = свежий дневной "
-        "P/E / среднегодовой рост за два дальних года (CAGR 2027–2028). "
-        "Мультипликаторы (P/E, бета, волатильность) обновляются каждый день "
-        "как обычно. Обновить прогноз можно кнопкой ниже (открытые источники) "
-        "или вручную из Wind — см. инструкцию."
-    )
+    rep = st.session_state.pop("growth_refresh_report", None)
+    if rep is not None:
+        if rep["written"] > 0 and rep["n_rows"] > 0:
+            st.success(
+                f"Пересчитано и записано в pe_cache: {rep['written']} строк. "
+                f"Прогноз получен для {rep['n_rows']} из {rep['total']} "
+                f"рядов, дальний год ({rep['last_year']}) — для "
+                f"{rep['n_last_year']} из {rep['total']}. Таблица ниже и "
+                "главная страница обновлены."
+            )
+        else:
+            st.error(
+                "Пересчёт завершился, но ни одного прогноза не получено: "
+                "открытые источники не ответили"
+                + (" — см. замечания ниже" if rep["issues"] else "")
+                + ". Вставьте готовые строки из файла "
+                "growth_snapshot_..._v19.xlsx (лист pe_cache_rows) вниз "
+                "вкладки pe_cache Google-таблицы — это не зависит от "
+                "доступа к источникам."
+            )
+        if rep["issues"]:
+            st.warning("Замечания пересчёта: " + "; ".join(rep["issues"]))
 
     try:
         gdf = index_growth.get_growth_table()
@@ -531,6 +541,24 @@ elif section == "Прогнозы роста прибыли (PEG)":
     prev_year = _maxy("growth_prev_year")
     disp_year = _maxy("growth_year")
     next_year = _maxy("growth_next_year")
+
+    shown_years = [y for y in (prev_year, disp_year, next_year) if y]
+    years_txt = (", ".join(str(y) for y in shown_years)
+                 if shown_years else "сейчас 2026, 2027 и 2028")
+    if len(shown_years) >= 2:
+        peg_cap = ("среднегодовой рост за все показанные годы (CAGR "
+                   f"{shown_years[0]}–{shown_years[-1]})")
+    else:
+        peg_cap = "рост за показанный год"
+    st.caption(
+        "Прогнозный рост прибыли — **статичное значение** в кэше (`pe_cache`): "
+        "он меняется медленно, а живой расчёт занимает минуты. На главной "
+        "странице — столбцы роста суммарной чистой прибыли за каждый "
+        f"прогнозный год ({years_txt}), а PEG = свежий дневной P/E / {peg_cap}. "
+        "Мультипликаторы (P/E, бета, волатильность) обновляются каждый день "
+        "как обычно. Обновить прогноз можно кнопкой ниже (открытые источники) "
+        "или вручную из Wind — см. инструкцию."
+    )
 
     if gdf.empty:
         st.info("Кэш прогнозов пуст: нажмите «Пересчитать», чтобы заполнить его в первый раз.")
@@ -571,11 +599,13 @@ elif section == "Прогнозы роста прибыли (PEG)":
                 "значение из Wind — см. инструкцию ниже."
             )
         st.caption(
-            "«База PEG» — знаменатель PEG: CAGR двух дальних прогнозных лет "
-            + (f"({disp_year}–{next_year})" if disp_year and next_year
-               else "(при наличии дальнего года)")
-            + " либо рост за последний доступный год, если дальнего года нет; "
-            "значение из Wind подставляется сюда напрямую."
+            "«База PEG» — знаменатель PEG: среднегодовой темп роста за все "
+            "показанные годы"
+            + (f" (CAGR {prev_year}–{next_year})" if prev_year and next_year
+               else "")
+            + "; если каких-то лет нет — по самому длинному непрерывному "
+            "ряду из доступных лет (один год — его рост); значение из Wind "
+            "подставляется сюда напрямую."
         )
 
     st.divider()
@@ -586,12 +616,31 @@ elif section == "Прогнозы роста прибыли (PEG)":
             "по одной акции за запрос. Это займёт 2–4 минуты — не закрывайте страницу…"
         ):
             try:
-                index_growth.refresh_growth_from_sources()
+                summary = index_growth.refresh_growth_from_sources()
+                rows = summary["rows"]
+                last_year = max(
+                    (int(d["y3"]) for d in rows.values() if d.get("y3")),
+                    default=None)
+                st.session_state["growth_refresh_report"] = {
+                    "written": summary["written"],
+                    "n_rows": sum(1 for d in rows.values()
+                                  if any(d.get(f) is not None
+                                         for f in ("g1", "g2y", "g3y"))),
+                    "n_last_year": sum(1 for d in rows.values()
+                                       if d.get("g3y") is not None),
+                    "last_year": str(last_year) if last_year else "—",
+                    "total": index_growth.N_TABLE_ROWS,
+                    "issues": summary["issues"][:6],
+                }
                 index_growth.get_growth_table.clear()
-                st.session_state["growth_refresh_ok"] = True
                 st.rerun()
             except Exception as e:
-                st.error(f"Пересчёт не удался: {e}")
+                st.error(
+                    f"Пересчёт не удался: {e}. Если проблема повторяется — "
+                    "вставьте готовые строки из файла "
+                    "growth_snapshot_..._v19.xlsx (лист pe_cache_rows) вниз "
+                    "вкладки pe_cache Google-таблицы."
+                )
 
     with st.expander("Как обновлять прогнозы из Wind (рекомендуется)"):
         st.markdown(
@@ -600,8 +649,8 @@ elif section == "Прогнозы роста прибыли (PEG)":
             "2. В строке нужного ряда заполните столбец **growth_pct** — "
             "прогнозный темп роста чистой прибыли из Wind, %. Значение "
             "подставляется в **базу PEG** (сейчас это CAGR за "
-            + (f"{disp_year}–{next_year} годы" if disp_year and next_year
-               else "два дальних прогнозных года")
+            + (f"{prev_year}–{next_year} годы" if prev_year and next_year
+               else "все показанные прогнозные годы")
             + ", например `13,2`); столбцы роста по годам на главной "
             "остаются из кэша. Идентификатор в столбце **key** — любой из: "
             "ключ ряда (`csi300`, `semi`, `ai`, `robot`, `sat`, `autos`, "
@@ -613,8 +662,8 @@ elif section == "Прогнозы роста прибыли (PEG)":
             "на главной странице.\n"
             "4. В Wind это индикаторы группы **万得一致预期** (Wind consensus) — "
             "например, консенсусный CAGR чистой прибыли индекса за "
-            + (f"{disp_year}–{next_year} годы" if disp_year and next_year
-               else "два дальних года")
+            + (f"{prev_year}–{next_year} годы" if prev_year and next_year
+               else "все показанные годы")
             + ". Для гонконгских строк берите консенсус по "
             "соответствующим индексам.\n"
             "5. Значение из Wind перекрывает базу PEG полностью. На главной "
